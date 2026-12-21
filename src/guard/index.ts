@@ -29,7 +29,7 @@ import {
   typingMs,
 } from "./policy.js";
 import { GuardStore } from "./store.js";
-import type { Json } from "./events.js";
+import type { GuardEvent, Json } from "./events.js";
 import type { MessageRow, MessageView, NumberRow } from "./store.js";
 
 export type { MessageStatus } from "./store.js";
@@ -40,6 +40,8 @@ export interface GuardOptions {
   url: string;
   /** The SQLite file. Default: `wuzapi-guard.db` in the current folder. */
   db?: string;
+  /** Where `WUZAPI_GLOBAL_WEBHOOK` pointed before the guard. Every event still gets there, unchanged. */
+  eventsTo?: string;
   /** Called with one line when something needs a look. Default: `console.warn`. */
   log?: (line: string) => void;
   /** For tests: the clock, the dice and the pause. */
@@ -191,6 +193,7 @@ export class Guard {
   readonly eventsPath: string;
 
   private readonly url: string;
+  private readonly eventsTo: string | undefined;
   private readonly store: GuardStore;
   private readonly log: (line: string) => void;
   private readonly now: () => number;
@@ -206,6 +209,7 @@ export class Guard {
 
   constructor(options: GuardOptions) {
     this.url = options.url.replace(/\/+$/, "");
+    this.eventsTo = options.eventsTo;
     this.log = options.log ?? console.warn;
     this.now = options.now ?? Date.now;
     this.random = options.random ?? Math.random;
@@ -765,11 +769,31 @@ export class Guard {
   private async onEvent(request: Request, url: URL): Promise<Response> {
     if (!sameSecret(url.searchParams.get("key") ?? "", this.eventsKey))
       return answer(401, "Wrong key. Copy the address again from the panel at /guard.");
-    const now = this.now();
-    const type = request.headers.get("content-type") ?? "";
-    const event = parseEvent(type, await request.text(), now);
-    if (!event) return answer(200, { Details: "Ignored" });
+    const raw = await request.text();
+    const event = parseEvent(request.headers.get("content-type") ?? "", raw, this.now());
+    if (event) this.learn(event);
+    return this.eventsTo ? this.passOn(this.eventsTo, request, raw) : answer(200, { Details: "Read" });
+  }
 
+  /** The same event, byte for byte, so its signature still matches. The answer goes back, so wuzapi can retry. */
+  private async passOn(to: string, request: Request, raw: string): Promise<Response> {
+    const headers = new Headers(request.headers);
+    for (const name of HOP_HEADERS) headers.delete(name);
+    const signal = AbortSignal.timeout(CALL_TIMEOUT_MS);
+    try {
+      const response = await fetch(to, { method: "POST", headers, body: raw, signal });
+      await response.body?.cancel();
+      return response.ok
+        ? answer(200, { Details: "Read" })
+        : answer(502, `The app that reads the events answered ${response.status}`);
+    } catch (error) {
+      this.log(`An event did not reach ${new URL(to).host}: ${String(error)}`);
+      return answer(502, "The app that reads the events did not answer.");
+    }
+  }
+
+  private learn(event: GuardEvent): void {
+    const now = this.now();
     const pairing = event.type === "QR" || event.type === "PairSuccess";
     const number = this.numberFor(event.userId, pairing ? "new" : "established");
     number.lastEventAt = now;
@@ -789,7 +813,6 @@ export class Guard {
       this.store.hear(number.id, this.store.resolve(number.id, person), at);
     if (event.type === "Connected") this.offlineUntil.delete(number.id);
     if (event.heard.length || event.type === "Connected") void this.drain(number.id);
-    return answer(200, { Details: "Read" });
   }
 
   /** What became of a message, for the app that sent it. */

@@ -14,6 +14,8 @@ Options (or environment variables):
   --port <number>   Port to listen on. Default 8090. (PORT)
   --host <address>  Address to listen on. Default 127.0.0.1. (HOST)
   --db <file>       Where the queue is kept. Default ./wuzapi-guard.db (GUARD_DB)
+  --events-to <url> Where WUZAPI_GLOBAL_WEBHOOK pointed before, if you used it.
+                    Every event still gets there. (GUARD_EVENTS_TO)
   --help            Show this text.
 
 The wuzapi address can also come from WUZAPI_URL.`;
@@ -31,6 +33,7 @@ async function main(): Promise<void> {
       port: { type: "string", default: env.PORT ?? "8090" },
       host: { type: "string", default: env.HOST ?? "127.0.0.1" },
       db: { type: "string", default: env.GUARD_DB ?? "wuzapi-guard.db" },
+      "events-to": { type: "string", default: env.GUARD_EVENTS_TO ?? "" },
       help: { type: "boolean", default: false },
     },
   });
@@ -39,6 +42,9 @@ async function main(): Promise<void> {
   const url = positionals[0] ?? env.WUZAPI_URL;
   if (!url) fail("Tell me where wuzapi is.");
   if (!/^https?:\/\//.test(url)) fail(`"${url}" is not an address. It starts with http:// or https://`);
+  const eventsTo = values["events-to"];
+  if (eventsTo && !/^https?:\/\//.test(eventsTo))
+    fail(`"${eventsTo}" is not an address. It starts with http:// or https://`);
   const port = Number(values.port);
   if (!Number.isInteger(port) || port < 0 || port > 65535) fail(`"${values.port}" is not a port.`);
 
@@ -48,7 +54,7 @@ async function main(): Promise<void> {
     console.error(`The guard needs Node 22.13 or newer. This is ${process.version}.`);
     return process.exit(1);
   });
-  const guard = createGuard({ url, db: values.db }).start();
+  const guard = createGuard({ url, db: values.db, ...(eventsTo && { eventsTo }) }).start();
 
   const server = createServer((incoming, outgoing) => {
     const serve = async (): Promise<void> => {

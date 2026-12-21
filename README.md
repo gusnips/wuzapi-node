@@ -119,6 +119,8 @@ registered without the ninth digit gets your message whichever way you write it.
    ```
 
    Your own webhooks keep working. Each user must be subscribed to `Message`.
+   Do you already use this variable? Start the guard with
+   `--events-to <the old address>`, and every event still gets there.
 3. Open the panel at `http://localhost:8090/guard/` and sign in with WuzAPI's
    admin token. You can link phones, see and cancel what waits, and change the
    rules of each number.
@@ -181,6 +183,7 @@ counts.
 | `--port` | `PORT`       | `8090`                |                                                        |
 | `--host` | `HOST`       | `127.0.0.1`           | Use `0.0.0.0` in a container                           |
 | `--db`   | `GUARD_DB`   | `./wuzapi-guard.db`   | Holds the queue and the tokens. Keep it private        |
+| `--events-to` | `GUARD_EVENTS_TO` |                   | Where `WUZAPI_GLOBAL_WEBHOOK` pointed before           |
 
 It needs Node 22.13 or newer. Run one guard per WuzAPI server.
 

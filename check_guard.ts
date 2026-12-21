@@ -450,6 +450,34 @@ await check("a wuzapi that is down got nothing, so the same Id can try again", a
   await stop(second);
 });
 
+await check("the app that already read the events still gets them, unchanged", async () => {
+  const seen: { signature: unknown; raw: string }[] = [];
+  let status = 200;
+  const app = createServer((req, res) => {
+    void req.toArray().then((parts) => {
+      seen.push({ signature: req.headers["x-hmac-signature"], raw: Buffer.concat(parts).toString() });
+      res.writeHead(status).end();
+    });
+  });
+  await new Promise<void>((done) => app.listen(0, "127.0.0.1", done));
+  guard.close();
+  const eventsTo = `http://127.0.0.1:${(app.address() as AddressInfo).port}/hook?token=x`;
+  guard = createGuard({ ...options, eventsTo });
+  const body = JSON.stringify({ type: "Message", userID: "u1", event: { Info: { Chat: "5511911111111@s.whatsapp.net", IsFromMe: false }, Message: { conversation: "olá" } } });
+  const headers = { "content-type": "application/json", "x-hmac-signature": "abc" };
+  const post = (path: string): Promise<Response> => call(path, { method: "POST", headers, body });
+  assert.equal((await post(guard.eventsPath)).status, 200);
+  assert.deepEqual(seen, [{ signature: "abc", raw: body }]);
+  status = 500;
+  assert.equal((await post(guard.eventsPath)).status, 502);
+  assert.equal((await post("/guard/events?key=wrong")).status, 401);
+  assert.equal(seen.length, 2);
+  await send("5511922222222");
+  assert.equal((await send("5511911111111")).Details, "Sent");
+  app.close();
+  app.closeAllConnections();
+});
+
 await check("a number removed from wuzapi takes its queue along", async () => {
   await send("5511911111111");
   await send("5511922222222", "Waits");
