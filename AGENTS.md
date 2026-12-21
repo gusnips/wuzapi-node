@@ -4,9 +4,12 @@ Guidance for AI coding agents working in this repository.
 
 ## What this is
 
-`wuzapi` — a TypeScript client library for [WuzAPI](https://github.com/asternic/wuzapi), a Go multi-user/multi-device WhatsApp REST server. This package is a **thin, fully-typed HTTP wrapper**: it owns no business logic, no state, and no retry/queue behavior. Every method maps 1:1 to a WuzAPI endpoint.
+`wuzapi` — a TypeScript client library for [WuzAPI](https://github.com/asternic/wuzapi), a Go multi-user/multi-device WhatsApp REST server. It ships two things:
 
-Consequence: the value of a change is almost entirely in *type fidelity to the server*, not in cleverness. When the server contract and the local types disagree, the server wins — fix the types.
+- **The client** (`src/`, everything outside `src/guard`): a **thin, fully-typed HTTP wrapper**. It owns no business logic, no state, and no retry/queue behavior. Every method maps 1:1 to a WuzAPI endpoint.
+- **The guard** (`src/guard`, `src/cli.ts`, `panel/`): a proxy in front of a WuzAPI server, with a queue, daily limits and a panel. All sending rules live here. See [The guard](#the-guard).
+
+For the client, the value of a change is almost entirely in *type fidelity to the server*, not in cleverness. When the server contract and the local types disagree, the server wins — fix the types.
 
 ## Commands
 
@@ -14,16 +17,17 @@ Package manager is **bun** (`packageManager: bun@1.3.8`). Use `bun run`, not `np
 
 ```bash
 bun install
-bun run lint          # oxlint src
+bun run lint          # oxlint src panel/src
 bun run lint:fix
 bun run typecheck     # tsc --noEmit — the primary correctness gate
-bun run test          # bun check_response_handling.ts
-bun run build         # vite build (cleans dist first via prebuild)
+bun run test          # bun check_response_handling.ts && bun check_guard.ts
+bun run build         # client + guard, then the panel, then the declarations
+bun run panel         # the panel with hot reload
 node check_endpoints.js   # diff openapi-spec.yml against implemented routes
 bun run release:patch     # bun pm version patch && bun publish
 ```
 
-**There is no test framework, and none should be added.** `typecheck` + `lint` carry most of the weight. `bun run test` runs `check_response_handling.ts`, a single dependency-free script that exercises `BaseClient` against a throwaway `node:http` server using `node:assert` — follow that shape for any new check. `lint`, `typecheck`, and `test` all run on `prepublishOnly`.
+**There is no test framework, and none should be added.** `typecheck` + `lint` carry most of the weight. `bun run test` runs two dependency-free scripts that use `node:assert` against a throwaway `node:http` server: `check_response_handling.ts` for `BaseClient` and `check_guard.ts` for the guard — follow that shape for any new check. `lint`, `typecheck`, and `test` all run on `prepublishOnly`.
 
 ## Architecture
 
@@ -70,6 +74,28 @@ Prefer discriminated unions and mapped types over loose records; `UserModule.set
 Vite library mode, **CJS output only**, with `axios` external and sourcemaps on. Vite writes the JavaScript and its source maps, then `tsc -p tsconfig.build.json` writes the declarations (one `.d.ts` per source file; `vite-plugin-dts` cannot run on TypeScript 7). Module entry points are derived by reading `src/modules/` at config time, so a new module gets its deep-import path automatically — the list used to be hand-maintained and had silently drifted. The three non-module entries (`index`, `client`, `wuzapi-client`) and `types/index` are still listed explicitly.
 
 Note `package.json` maps both `import` and `require` to the same CJS `dist/index.js`, and `dist/` is gitignored (built at publish time).
+
+`vite build` alone empties `dist/`, panel included. Use `bun run build` when you need the panel.
+
+## The guard
+
+| File | What |
+| --- | --- |
+| `src/guard/policy.ts` | The rules as pure functions: reply window, daily ramp, gap, phone forms |
+| `src/guard/events.ts` | Reads WuzAPI's webhooks: who wrote, LID and phone pairs, restrictions |
+| `src/guard/store.ts` | The SQLite file (`node:sqlite`): numbers, people, aliases, messages |
+| `src/guard/index.ts` | The proxy, the queue and the panel's routes |
+| `src/cli.ts` | `npx wuzapi` |
+| `panel/` | The panel (Preact, English and Portuguese), built into `dist/panel` |
+
+What must stay true:
+
+- **A message that may have arrived is never sent again.** `readOutcome` and `unanswered` decide it. Only an error that proves nothing left counts as `failed`; anything vague is `unknown`. The patterns come from WuzAPI's handlers and whatsmeow's errors, so check both before you change them.
+- **No `await` between reading the turn and taking it** in `send` and `release`. That is what stops two requests from taking the same turn.
+- **The guard never decides from a guess.** If WuzAPI doesn't answer, a known number keeps its rules and an unknown token gets a 502.
+- **One person, one key.** `personKey` joins the forms of one phone and `aliases` joins a LID to its phone. Compare people by that key, never by the address the app wrote.
+- **Text is kept only while a message waits.** `settle` clears it.
+- Every other route passes through untouched, answers included.
 
 ## Working in this codebase
 
