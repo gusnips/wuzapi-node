@@ -18,5 +18,27 @@
     "typescript/no-explicit-any": "warn",
     "typescript/no-empty-object-type": "off",
     "typescript/explicit-function-return-type": "warn"
-  }
+  },
+  "overrides": [
+    {
+      "files": [
+        "src/guard/**",
+        "src/cli.ts"
+      ],
+      "env": {
+        "node": true
+      }
+    },
+    {
+      "files": [
+        "panel/src/**"
+      ],
+      "env": {
+        "browser": true
+      },
+      "rules": {
+        "typescript/explicit-function-return-type": "off"
+      }
+    }
+  ]
 }

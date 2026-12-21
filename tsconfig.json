@@ -27,6 +27,8 @@
   "include": [
     "src",
     "vite.config.ts",
+    "vite.panel.config.ts",
+    "check_guard.ts",
     "check_response_handling.ts"
   ]
 }
