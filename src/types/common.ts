@@ -15,6 +15,11 @@ export interface RequestOptions {
    * user routes, an admin token on `/admin/*`.
    */
   token?: string;
+  /**
+   * Skips the guard's queue for this message, for example a login code somebody is waiting for. A
+   * wuzapi server without the guard in front ignores it.
+   */
+  sendNow?: boolean;
 }
 
 export interface WuzapiResponse<T = unknown> {
