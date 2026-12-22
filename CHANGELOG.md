@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-22
+
+### Added
+
+- `Pairing.handle(body)`: the whole server side of a "link WhatsApp" screen in one route. It says which number is linked, gives the QR code or a code to type, and logs the phone out. A refusal comes back as a reason, not as an error. `WhatsAppNumber` from `@whatsapi.sh/react` is the screen that talks to it
+- `Pairing.unlink()`: logs the phone out, so another one can be linked
+
 ## [1.14.1] - 2026-12-22
 
 ### Fixed

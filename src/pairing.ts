@@ -30,6 +30,37 @@ export type PairingState =
       secondsLeft: number;
     };
 
+/** What a pairing screen asks. `WhatsAppNumber` from `@whatsapi.sh/react` sends exactly these. */
+export type PairingRequest =
+  | { action: "status" }
+  | { action: "pair" }
+  | { action: "code"; phone: string }
+  | { action: "unlink" };
+
+/**
+ * What `handle()` answers. `problem` says why it can't go on:
+ * - `setup`: WuzAPI doesn't take the token.
+ * - `phone`: that is not a full phone number, with its country code.
+ * - `wait`: too many linking codes. `retryAfter` says how many seconds to wait.
+ * - `busy`: the last session is still closing, or the first QR code isn't here yet.
+ * - `unavailable`: WuzAPI didn't answer.
+ */
+export type PairingAnswer =
+  | { number: LinkedNumber }
+  | { pairing: PairingState }
+  | { linkingCode: string }
+  | Refusal;
+
+interface LinkedNumber {
+  status: "none" | "connected" | "disconnected";
+  phone: string | null;
+}
+
+interface Refusal {
+  problem: "setup" | "phone" | "wait" | "busy" | "unavailable";
+  retryAfter?: number;
+}
+
 export class PairingError extends Error {
   constructor(
     /**
@@ -89,6 +120,29 @@ export class Pairing {
     this.now = options.now ?? Date.now;
   }
 
+  /**
+   * Answers the pairing screen: give it the request body as it came, behind your own admin check.
+   * A refusal comes back as `problem`, not as a throw, so the screen can explain it.
+   */
+  async handle(body: unknown, options?: RequestOptions): Promise<PairingAnswer> {
+    const request = parse(body);
+    try {
+      switch (request.action) {
+        case "status":
+          return { number: await this.number(options) };
+        case "pair":
+          return { pairing: await this.read(options) };
+        case "code":
+          return await this.code(request.phone, options);
+        case "unlink":
+          await this.unlink(options);
+          return { number: { status: "none", phone: null } };
+      }
+    } catch (error) {
+      return problemOf(error);
+    }
+  }
+
   /** What the screen should show now. Opens a session when there is none. */
   read(options?: RequestOptions): Promise<PairingState> {
     return this.inTurn(options, () => this.look(options));
@@ -97,6 +151,20 @@ export class Pairing {
   /** A code to type on the phone, for someone who can't scan. Only works while a QR code is up. */
   code(phone: string, options?: RequestOptions): Promise<{ linkingCode: string }> {
     return this.inTurn(options, () => this.askCode(phone, options));
+  }
+
+  /** Logs the phone out, so another one can be linked. */
+  unlink(options?: RequestOptions): Promise<void> {
+    return this.inTurn(options, async () => {
+      await this.client.session.logout(options);
+      this.sessions.delete(keyOf(options));
+    });
+  }
+
+  private async number(options?: RequestOptions): Promise<LinkedNumber> {
+    const { connected, loggedIn, jid } = await this.client.session.getStatus(options);
+    if (!jid) return { status: "none", phone: null };
+    return { status: connected && loggedIn ? "connected" : "disconnected", phone: phoneOf(jid) };
   }
 
   /** One call at a time per number: two open tabs must not open two sessions. */
@@ -112,7 +180,7 @@ export class Pairing {
     const { connected, loggedIn, jid } = await this.client.session.getStatus(options);
     if (connected && loggedIn) {
       this.sessions.delete(key);
-      return { state: "connected", phone: jid.replace(/[:.@].*$/, "") };
+      return { state: "connected", phone: phoneOf(jid) };
     }
 
     const now = this.now();
@@ -226,3 +294,26 @@ export class Pairing {
 }
 
 const keyOf = (options?: RequestOptions): string => options?.token ?? "";
+
+const phoneOf = (jid: string): string => jid.replace(/[:.@].*$/, "");
+
+function parse(body: unknown): PairingRequest {
+  const { action, phone } = (typeof body === "object" && body !== null ? body : {}) as Record<
+    string,
+    unknown
+  >;
+  if (action === "status" || action === "pair" || action === "unlink") return { action };
+  if (action === "code" && typeof phone === "string") return { action, phone };
+  throw new TypeError("Pairing.handle: not a request from the pairing screen");
+}
+
+function problemOf(error: unknown): Refusal {
+  if (error instanceof PairingError) {
+    if (error.reason === "phone") return { problem: "phone" };
+    if (error.reason === "wait") return { problem: "wait", retryAfter: error.retryAfter };
+    return { problem: "busy" };
+  }
+  if (error instanceof WuzapiError)
+    return { problem: error.code === 401 ? "setup" : "unavailable" };
+  throw error;
+}
