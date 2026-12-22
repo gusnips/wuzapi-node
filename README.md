@@ -2,6 +2,8 @@
 
 A comprehensive TypeScript client library for the [WuzAPI WhatsApp API](https://github.com/asternic/wuzapi). This library provides a simple and intuitive interface to interact with WhatsApp through the WuzAPI service.
 
+It also comes with a [guard](#-guard-space-out-your-messages) that spaces out your messages, so WhatsApp is less likely to block your number.
+
 ## 🚀 Features
 
 - 🔥 **Full TypeScript Support** - Complete type definitions for all API endpoints
@@ -73,6 +75,166 @@ console.log("Scan this QR code:", qr.QRCode);
 // Pair using phone number (generates verification code)
 await client.session.pairPhone("5491155554444");
 ```
+
+## 🚦 Guard: space out your messages
+
+WhatsApp blocks numbers that write to many people in a short time. The guard is
+a small server that sits in front of WuzAPI and spaces your messages out. It
+comes with this package:
+
+```bash
+npx wuzapi http://localhost:8080
+```
+
+Then change one thing in your app: the WuzAPI address. Use
+`http://localhost:8090` instead of `http://localhost:8080`. The routes and the
+tokens stay the same, in any language.
+
+The guard lowers the risk of a block. It can't remove it: WhatsApp doesn't
+support this kind of connection.
+
+### What it does with a message
+
+| Who gets it                              | When it leaves                                                                 |
+| ---------------------------------------- | ------------------------------------------------------------------------------ |
+| Someone who wrote in the last 24 hours   | At once                                                                        |
+| A group or a channel                     | At once                                                                        |
+| Anyone else                              | One person at a time, 15 to 25 minutes apart                                   |
+| Someone this number never wrote to       | Same wait, and it uses one of the day's new people: 5, 10 or 20 by number age  |
+
+Several messages to the same person within 2 minutes go together, so a text and
+its photo don't get split up. All other routes go straight to WuzAPI.
+
+The guard also asks WhatsApp how it files each phone. A Brazilian number
+registered without the ninth digit gets your message whichever way you write it.
+
+### Set it up
+
+1. Start the guard. It prints three addresses: one for your apps, one for the
+   panel and one for the replies.
+2. Start WuzAPI with the third one, so the guard knows who wrote to you:
+
+   ```bash
+   WUZAPI_GLOBAL_WEBHOOK="http://localhost:8090/guard/events?key=..."
+   ```
+
+   Your own webhooks keep working. Each user must be subscribed to `Message`.
+   Do you already use this variable? Start the guard with
+   `--events-to <the old address>`, and every event still gets there.
+3. Open the panel at `http://localhost:8090/guard/` and sign in with WuzAPI's
+   admin token. You can link phones, see and cancel what waits, and change the
+   rules of each number.
+
+**Is the number already busy?** Turn the spacing off in the panel for the first
+24 hours. The guard learns who writes to you, and then you turn it back on.
+
+### What your app gets back
+
+A message that waits gets an answer right away:
+
+```json
+{
+  "code": 200,
+  "data": { "Details": "Queued", "Timestamp": 1767225600, "Id": "3EB0..." },
+  "success": true
+}
+```
+
+`Timestamp` is when it should leave. To see what became of it, ask with the same
+token:
+
+```bash
+curl -H "token: your-user-token" http://localhost:8090/guard/messages/3EB0...
+```
+
+| `Status`   | Meaning                                                                    |
+| ---------- | -------------------------------------------------------------------------- |
+| `queued`   | It is waiting                                                              |
+| `sending`  | It is leaving right now                                                    |
+| `sent`     | WhatsApp took it                                                           |
+| `failed`   | It didn't leave. `Error` says why                                          |
+| `unknown`  | WuzAPI stopped answering halfway. It may have arrived, so it is not resent |
+| `canceled` | Someone canceled it in the panel, or another phone was linked              |
+
+When the number has written to all the new people it can today, the answer is
+`429`, with `Retry-After` in seconds.
+
+Send your own `Id` if your app retries: the same `Id` twice is one message.
+
+### Send without waiting
+
+For a login code someone is waiting for:
+
+```typescript
+await client.chat.sendText(
+  { Phone: "5491155554444", Body: "Your code is 123456" },
+  { sendNow: true }
+);
+```
+
+Without this client, send the header `X-Guard: now`. The daily limit still
+counts.
+
+### Options
+
+| Option   | Variable     | Default               |                                                        |
+| -------- | ------------ | --------------------- | ------------------------------------------------------ |
+| address  | `WUZAPI_URL` |                       | Where WuzAPI is                                        |
+| `--port` | `PORT`       | `8090`                |                                                        |
+| `--host` | `HOST`       | `127.0.0.1`           | Use `0.0.0.0` in a container                           |
+| `--db`   | `GUARD_DB`   | `./wuzapi-guard.db`   | Holds the queue and the tokens. Keep it private        |
+| `--events-to` | `GUARD_EVENTS_TO` |                   | Where `WUZAPI_GLOBAL_WEBHOOK` pointed before           |
+
+It needs Node 22.13 or newer. Run one guard per WuzAPI server.
+
+<details>
+<summary><strong>With Docker Compose</strong></summary>
+
+```yaml
+services:
+  guard:
+    image: node:24-alpine
+    command: npx -y wuzapi http://wuzapi:8080 # the name of your WuzAPI service
+    environment:
+      HOST: 0.0.0.0
+      GUARD_DB: /data/guard.db
+    volumes:
+      - guard:/data
+    ports:
+      - "127.0.0.1:8090:8090"
+    restart: unless-stopped
+
+volumes:
+  guard:
+```
+
+Inside Compose, WuzAPI reaches the guard by its service name:
+`WUZAPI_GLOBAL_WEBHOOK=http://guard:8090/guard/events?key=...`. The key is in
+the guard's log.
+
+</details>
+
+<details>
+<summary><strong>Inside your own server</strong></summary>
+
+```typescript
+import { createGuard } from "wuzapi/guard";
+
+const guard = createGuard({ url: "http://localhost:8080" }).start();
+Bun.serve({ port: 8090, fetch: guard.fetch });
+```
+
+`guard.fetch` takes a `Request` and returns a `Response`, so it fits any server
+that speaks fetch.
+
+</details>
+
+### What it doesn't cover
+
+- Adding strangers to a group. WhatsApp blocks numbers for that too.
+- Messages sent from the phone, or by an app that still uses WuzAPI's address.
+- A proxy set on a WuzAPI user can also carry its webhooks. If replies don't
+  reach the guard, check that the proxy can reach the guard's address.
 
 ## 🔧 Configuration
 

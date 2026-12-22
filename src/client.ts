@@ -95,6 +95,7 @@ export class BaseClient {
     return {
       ...this.defaultHeaders,
       [isAdmin ? "Authorization" : "token"]: token,
+      ...(options?.sendNow && { "x-guard": "now" }),
     };
   }
 

@@ -22,11 +22,13 @@ export default defineConfig({
         "wuzapi-client": resolve(__dirname, "src/wuzapi-client.ts"),
         ...moduleEntries,
         "types/index": resolve(__dirname, "src/types/index.ts"),
+        "guard/index": resolve(__dirname, "src/guard/index.ts"),
+        cli: resolve(__dirname, "src/cli.ts"),
       },
       formats: ["cjs"],
     },
     rollupOptions: {
-      external: ["axios"],
+      external: ["axios", /^node:/],
       output: {
         entryFileNames: "[name].js",
         chunkFileNames: "[name].js",

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-22
+
+### Added
+
+- **The guard**: `npx wuzapi http://localhost:8080` starts a server in front of WuzAPI that speaks the same API. Replies leave at once. Messages to anyone else leave one person at a time, 15 to 25 minutes apart, and a number writes to 5, 10 or 20 new people a day, by its age. It has a panel at `/guard/` to link phones, see and cancel what waits, and change the rules of each number. It needs Node 22.13 or newer
+- `wuzapi/guard`: `createGuard()`, to run the guard inside your own server
+- `sendNow` in the request options sends `X-Guard: now`, which skips the guard's queue for one message. WuzAPI without a guard ignores it
+
 ## [1.12.0] - 2026-09-23
 
 > **Upgrading:** `ConnectFailureReason` now holds the codes the server really

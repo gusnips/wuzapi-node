@@ -54,3 +54,5 @@ temp/
 
 # Optional eslint cache
 .eslintcache
+# The guard keeps tokens and waiting messages here
+wuzapi-guard.db*

@@ -1,0 +1,543 @@
+/* A signal box: calm slate, and three lamps (go, wait, stop) that only ever mean status.
+   Actions are ink, so no lamp looks like something to press. The system typeface is on
+   purpose: the panel ships inside an npm package and must not fetch or carry a font. */
+:root {
+  color-scheme: light dark;
+  --page: light-dark(oklch(97.5% 0.003 230), oklch(20% 0.009 230));
+  --sheet: light-dark(oklch(100% 0 0), oklch(24% 0.01 230));
+  --line: light-dark(oklch(88% 0.008 230), oklch(34% 0.012 230));
+  --edge: light-dark(oklch(60% 0.015 230), oklch(56% 0.015 230));
+  --ink: light-dark(oklch(26% 0.015 230), oklch(94% 0.005 230));
+  --soft: light-dark(oklch(46% 0.018 230), oklch(74% 0.014 230));
+  --ink-hover: light-dark(oklch(36% 0.02 230), oklch(85% 0.01 230));
+  --wash: light-dark(oklch(94.5% 0.006 230), oklch(29% 0.012 230));
+  --go: light-dark(oklch(48% 0.11 155), oklch(76% 0.13 155));
+  --wait: light-dark(oklch(50% 0.1 70), oklch(80% 0.12 78));
+  --stop: light-dark(oklch(50% 0.17 27), oklch(74% 0.14 25));
+  --caution: light-dark(oklch(96% 0.03 85), oklch(30% 0.035 75));
+  font: 16px/1.5 system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--page);
+  accent-color: var(--ink);
+  -webkit-text-size-adjust: 100%;
+}
+
+* {
+  box-sizing: border-box;
+}
+::selection {
+  background: light-dark(oklch(88% 0.04 230), oklch(42% 0.05 230));
+}
+body,
+h1,
+h2,
+p,
+ol,
+ul,
+fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+ol,
+ul {
+  list-style: none;
+}
+h1 {
+  font-size: 1.5rem;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+h2 {
+  font-size: 1.0625rem;
+  line-height: 1.3;
+}
+p {
+  max-width: 65ch;
+  text-wrap: pretty;
+}
+a {
+  color: inherit;
+}
+time,
+.who,
+.today,
+.count,
+.link-code,
+input[type="number"] {
+  font-variant-numeric: tabular-nums;
+}
+:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+/* Layout */
+.home {
+  display: grid;
+  min-height: 100dvh;
+}
+.home > nav {
+  padding: max(20px, env(safe-area-inset-top)) 16px 20px;
+  display: grid;
+  gap: 16px;
+  align-content: start;
+}
+.home > main {
+  padding: 24px 16px max(48px, env(safe-area-inset-bottom));
+  background: var(--sheet);
+  min-width: 0;
+}
+.home.one > nav,
+.home.all > main:empty {
+  display: none;
+}
+@media (min-width: 800px) {
+  .home {
+    grid-template-columns: 264px minmax(0, 1fr);
+  }
+  .home.one > nav {
+    display: grid;
+  }
+  .home > nav {
+    border-right: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    height: 100dvh;
+    overflow-y: auto;
+  }
+  .home > main {
+    padding: 28px 40px 64px;
+  }
+  .home > main > * {
+    max-width: 760px;
+  }
+  .back {
+    display: none;
+  }
+}
+
+.mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 650;
+}
+.mark svg {
+  width: 24px;
+}
+.mark-box {
+  fill: light-dark(oklch(28% 0.015 230), oklch(36% 0.015 230));
+}
+.mark-wait {
+  fill: oklch(80% 0.12 78);
+}
+.mark-go {
+  fill: oklch(72% 0.13 155);
+}
+
+nav ul {
+  display: grid;
+  gap: 2px;
+  margin: 0 -8px;
+}
+nav li a {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0 8px;
+  padding: 10px 8px;
+  border-radius: 8px;
+  text-decoration: none;
+}
+nav li strong {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+nav li a[aria-current] {
+  background: var(--wash);
+}
+@media (hover: hover) and (pointer: fine) {
+  nav li a:hover {
+    background: var(--wash);
+  }
+}
+.count {
+  font-size: 0.875rem;
+  color: var(--soft);
+}
+
+.status {
+  font-size: 0.875rem;
+  white-space: nowrap;
+}
+.status::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.status.go {
+  color: var(--go);
+}
+.status.wait {
+  color: var(--wait);
+}
+.status.off {
+  color: var(--soft);
+}
+.status.off::before {
+  background: none;
+  box-shadow: inset 0 0 0 2px currentColor;
+}
+
+article {
+  display: grid;
+}
+article > * {
+  padding: 28px 0;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+article > .title {
+  padding-top: 0;
+  border: 0;
+  display: grid;
+  gap: 8px;
+}
+.title p:not(.caution) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  max-width: none;
+}
+.title .who,
+.title .today {
+  font-size: 0.875rem;
+}
+.back {
+  justify-self: start;
+  padding: 10px 0;
+}
+section,
+form {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+  justify-items: start;
+}
+form,
+section > .departures {
+  width: 100%;
+}
+article footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+/* Lines the words up with the page, not the invisible edge of the button. */
+article footer > .quiet:first-child {
+  margin-left: -12px;
+}
+.confirm:focus {
+  outline: none;
+}
+.confirm {
+  display: grid;
+  gap: 12px;
+  width: 100%;
+}
+
+/* The queue reads like a departures board: when, who, what. */
+.departures li {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr) auto;
+  gap: 0 12px;
+  align-items: center;
+  min-height: 48px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+.departures li:last-child {
+  border: 0;
+}
+.departures time {
+  font-weight: 650;
+}
+.departures .words {
+  grid-column: 2;
+  color: var(--soft);
+  font-size: 0.875rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.departures .button {
+  grid-column: 3;
+  grid-row: 1 / span 2;
+}
+.departures small {
+  display: block;
+  font-size: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.words.failed {
+  color: var(--stop);
+}
+.words.unknown {
+  color: var(--wait);
+}
+@media (min-width: 600px) {
+  .departures li {
+    grid-template-columns: 5.5rem 11rem minmax(0, 1fr) auto;
+  }
+  .departures .words {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .departures .button {
+    grid-column: 4;
+    grid-row: 1;
+  }
+}
+
+/* Forms */
+.field {
+  display: grid;
+  gap: 4px;
+  width: min(100%, 360px);
+}
+.label,
+legend {
+  font-weight: 550;
+}
+legend {
+  padding: 0 0 6px;
+}
+.help {
+  color: var(--soft);
+  font-size: 0.875rem;
+}
+input:not([type="radio"], [type="checkbox"]),
+textarea {
+  font: inherit;
+  color: inherit;
+  width: 100%;
+  min-height: 44px;
+  padding: 9px 12px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--sheet);
+  resize: vertical;
+}
+input[type="number"] {
+  width: 6rem !important;
+}
+.code {
+  font-family: ui-monospace, monospace !important;
+  font-size: 0.875rem !important;
+}
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 20px;
+}
+.choices label,
+.check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+}
+input[type="radio"],
+input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  flex: none;
+}
+.nested {
+  margin-left: 28px;
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  width: 100%;
+}
+.copy .field {
+  flex: 1 1 100%;
+}
+@media (min-width: 600px) {
+  .copy .field {
+    flex: 1 1 260px;
+    width: auto;
+    max-width: 480px;
+  }
+}
+
+.button {
+  font: inherit;
+  font-weight: 550;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--sheet);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    transform 120ms cubic-bezier(0.23, 1, 0.32, 1),
+    background-color 120ms;
+}
+.button:active {
+  transform: scale(0.97);
+}
+.button.main {
+  color: var(--page);
+  background: var(--ink);
+  border-color: var(--ink);
+}
+.button.quiet {
+  border-color: transparent;
+  background: none;
+  padding: 0 12px;
+}
+.button.danger {
+  color: var(--stop);
+  border-color: currentColor;
+}
+.button:disabled {
+  color: var(--soft);
+  border-color: var(--line);
+  cursor: default;
+  transform: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .button:hover:not(:disabled) {
+    background: var(--wash);
+  }
+  .button.main:hover {
+    background: var(--ink-hover);
+  }
+}
+/* Shows only when the answer takes a while, so quick ones don't flash. */
+.button[aria-busy="true"] {
+  cursor: progress;
+}
+.button[aria-busy="true"]::after,
+.loading::after {
+  content: "";
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  margin-left: 0.6em;
+  vertical-align: -0.08em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  opacity: 0;
+  animation:
+    turn 800ms linear infinite,
+    appear 1ms 300ms forwards;
+}
+@keyframes turn {
+  to {
+    rotate: 1turn;
+  }
+}
+@keyframes appear {
+  to {
+    opacity: 1;
+  }
+}
+
+.problem {
+  color: var(--stop);
+}
+.caution,
+.notice {
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--caution);
+}
+.notice {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 28px;
+}
+
+/* Linking a phone */
+.qr {
+  display: grid;
+  place-items: center;
+  width: min(100%, 288px);
+  aspect-ratio: 1;
+  padding: 16px;
+  border-radius: 12px;
+  /* A scanner needs dark on white, in both themes. */
+  background: #fff;
+  color: #222;
+  border: 1px solid var(--line);
+}
+.qr img {
+  width: 100%;
+  image-rendering: pixelated;
+}
+.qr p {
+  text-align: center;
+}
+.link-code {
+  font: 650 2rem/1.4 ui-monospace, monospace;
+  letter-spacing: 0.06em;
+}
+.end {
+  align-items: start;
+  width: 100%;
+}
+@media (min-width: 600px) {
+  /* Past the label, so the button sits beside the input. */
+  .end .button {
+    margin-top: 28px;
+  }
+}
+
+.sign-in {
+  display: grid;
+  gap: 16px;
+  align-content: center;
+  justify-items: start;
+  width: min(100%, 440px);
+  min-height: 80dvh;
+  margin: 0 auto;
+  padding: 24px;
+}
+.sign-in h1 {
+  margin-top: 16px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button:active {
+    transform: none;
+  }
+  .button[aria-busy="true"]::after,
+  .loading::after {
+    animation-duration: 3s, 1ms;
+  }
+}
