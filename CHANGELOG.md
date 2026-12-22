@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-22
+
+### Added
+
+- `Pairing`: links a phone from your own screen. `read()` opens the session, or joins the one already open, and answers with the QR code WhatsApp is showing now and the seconds left. `code()` gets a code to type on the phone, and stops before WhatsApp does. It waits through the drop right after a scan, and ends an old session that still holds the number
+
 ## [1.13.0] - 2026-12-22
 
 ### Added
