@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.1] - 2026-12-22
+
+### Fixed
+
+- `isValidWebhookPayload` said no to every event of a current WuzAPI server, because it asked for a `token` that WuzAPI doesn't send. An app that checks its webhook with it dropped every message in silence. `token` is now optional in the payload types, next to the `userID` and `instanceName` that do come
+
 ## [1.14.0] - 2026-12-22
 
 ### Added
