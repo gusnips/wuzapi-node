@@ -46,6 +46,11 @@ const server = createServer(async (req, res) => {
     return reply(200, { details: "Connected!" });
   }
   if (path === "/session/disconnect") return reply(200, { Details: "Disconnected" });
+  if (path === "/session/logout") {
+    if (!open) return reply(500, "no session");
+    Object.assign(number, { session: "closed", phone: "", qr: "" });
+    return reply(200, { Details: "Logged out" });
+  }
   if (path === "/session/qr")
     return open ? reply(200, { QRCode: number.qr }) : reply(500, "no session");
   if (path === "/session/pairphone")
@@ -148,6 +153,32 @@ async function main(): Promise<void> {
   number.refuseCode = 0;
   await pairing.code("5511911111111");
   ok("linking codes wait for the QR code and stop at three in half an hour");
+
+  pairing = start();
+  const asked = (body: unknown): Promise<unknown> => pairing.handle(body);
+  assert.deepEqual(await asked({ action: "status" }), { number: { status: "none", phone: null } });
+  assert.deepEqual(await asked({ action: "pair" }), {
+    pairing: { state: "pairing", secondsLeft: 160 },
+  });
+  assert.deepEqual(await asked({ action: "code", phone: "123" }), { problem: "phone" });
+  assert.deepEqual(await asked({ action: "code", phone: "5511911111111" }), { problem: "busy" });
+  number.qr = "data:x";
+  assert.deepEqual(await asked({ action: "code", phone: "5511911111111" }), {
+    linkingCode: "ABCD-1234",
+  });
+  assert.deepEqual(await asked({ action: "code", phone: "5511911111111" }), {
+    problem: "wait",
+    retryAfter: 60,
+  });
+  number.phone = "5511900000000";
+  assert.deepEqual(await asked({ action: "status" }), {
+    number: { status: "connected", phone: "5511900000000" },
+  });
+  assert.deepEqual(await asked({ action: "unlink" }), { number: { status: "none", phone: null } });
+  assert.deepEqual(await asked({ action: "unlink" }), { problem: "unavailable" });
+  await assert.rejects(asked({ action: "drop" }), TypeError);
+  await assert.rejects(asked(null), TypeError);
+  ok("answers a pairing screen, and a refusal comes back as a reason");
 
   console.log("\nAll pairing checks passed");
 }

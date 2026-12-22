@@ -6,7 +6,12 @@ export { WuzapiError } from "./client.js";
 
 // Linking a phone
 export { Pairing, PairingError } from "./pairing.js";
-export type { PairingOptions, PairingState } from "./pairing.js";
+export type {
+  PairingAnswer,
+  PairingOptions,
+  PairingRequest,
+  PairingState,
+} from "./pairing.js";
 
 // All types
 export * from "./types/index.js";

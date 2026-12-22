@@ -112,7 +112,17 @@ WhatsApp gives out about five of these codes in 30 minutes, so `Pairing` stops a
 
 One server for many numbers? Pass the token on each call: `pairing.read({ token })`. A number with no events yet needs `new Pairing(client, { events: ["Message"] })`.
 
-In React, `usePairing` and `PairingPanel` from [`@whatsapi.sh/react`](https://www.npmjs.com/package/@whatsapi.sh/react) draw the screen from these answers.
+Don't want to build the screen? In React, `WhatsAppNumber` from [`@whatsapi.sh/react`](https://www.npmjs.com/package/@whatsapi.sh/react) is all of it: the number, the QR code, the typed code and changing the number. It needs one route:
+
+```typescript
+app.post("/admin/whatsapp", requireAdmin, async (req, res) => res.json(await pairing.handle(req.body)));
+```
+
+```tsx
+<WhatsAppNumber askAge={false} request={(body) => post("/admin/whatsapp", body)} />
+```
+
+`handle` answers a refusal as `{ problem: "wait", retryAfter: 60 }` instead of throwing, so the screen can explain it. `pairing.unlink()` logs the phone out from your own code.
 
 ## 🚦 Guard: space out your messages
 
