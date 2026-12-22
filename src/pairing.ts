@@ -1,0 +1,228 @@
+import { WuzapiError } from "./client.js";
+import type { RequestOptions } from "./types/common.js";
+import type { WuzapiClient } from "./wuzapi-client.js";
+
+/** WhatsApp gives a session six codes: the first lasts 60 s, the other five 20 s each. */
+const SESSION_MS = 160_000;
+/**
+ * A session can look closed and still be on its way: it takes a second or two to open, and it
+ * drops for a moment right after a scan. Opening another one then would break the link.
+ */
+const GRACE_MS = 15_000;
+/** How many reads end an old session that won't let go, before the caller hears about it. */
+const MAX_RESTARTS = 3;
+/**
+ * WhatsApp gives a phone about five linking codes in 30 minutes, and its refusal can look like
+ * any other 400. Stopping at three keeps a person who insists from being locked out.
+ */
+const CODE_WINDOW_MS = 30 * 60_000;
+const MAX_CODES = 3;
+const CODE_GAP_MS = 60_000;
+const REFUSED_GAP_MS = 5 * 60_000;
+
+export type PairingState =
+  | { state: "connected"; phone: string }
+  | {
+      state: "pairing";
+      /** The code WhatsApp is showing right now, ready for an `<img src>`. Missing while there is none. */
+      qrCode?: string;
+      /** How long this session still shows codes. At zero, stop reading until someone asks for more. */
+      secondsLeft: number;
+    };
+
+export class PairingError extends Error {
+  constructor(
+    /**
+     * - `phone`: that is not a full phone number, with its country code.
+     * - `not-ready`: a linking code needs the first QR code, which is not here yet.
+     * - `wait`: too many linking codes. `retryAfter` says how many seconds to wait.
+     * - `stuck`: wuzapi keeps an old session open. Try again in a minute.
+     */
+    readonly reason: "phone" | "not-ready" | "wait" | "stuck",
+    message: string,
+    readonly retryAfter?: number
+  ) {
+    super(message);
+    this.name = "PairingError";
+  }
+}
+
+export interface PairingOptions {
+  /** The events to subscribe to on connect. Left out, wuzapi keeps the ones the number has. */
+  events?: string[];
+  /** For tests: the clock. */
+  now?: () => number;
+}
+
+interface Session {
+  startedAt: number;
+  /** When wuzapi last showed it running. */
+  seenAt: number;
+  restarts: number;
+}
+
+interface Codes {
+  since: number;
+  asked: number;
+  waitUntil: number;
+}
+
+/**
+ * Links a phone to wuzapi. Call `read()` every few seconds while the screen is open: it opens the
+ * session, or joins the one already open, and answers with what to show.
+ *
+ * ponytail: sessions live in this process. A restart forgets how long the open one has left, and
+ * two processes linking the same number at once don't see each other. A shared store fixes both.
+ */
+export class Pairing {
+  private readonly sessions = new Map<string, Session>();
+  private readonly codes = new Map<string, Codes>();
+  private readonly turns = new Map<string, Promise<unknown>>();
+  private readonly events: string[];
+  private readonly now: () => number;
+
+  constructor(
+    private readonly client: WuzapiClient,
+    options: PairingOptions = {}
+  ) {
+    this.events = options.events ?? [];
+    this.now = options.now ?? Date.now;
+  }
+
+  /** What the screen should show now. Opens a session when there is none. */
+  read(options?: RequestOptions): Promise<PairingState> {
+    return this.inTurn(options, () => this.look(options));
+  }
+
+  /** A code to type on the phone, for someone who can't scan. Only works while a QR code is up. */
+  code(phone: string, options?: RequestOptions): Promise<{ linkingCode: string }> {
+    return this.inTurn(options, () => this.askCode(phone, options));
+  }
+
+  /** One call at a time per number: two open tabs must not open two sessions. */
+  private inTurn<T>(options: RequestOptions | undefined, work: () => Promise<T>): Promise<T> {
+    const key = keyOf(options);
+    const turn = (this.turns.get(key) ?? Promise.resolve()).then(work);
+    this.turns.set(key, turn.catch(() => {}));
+    return turn;
+  }
+
+  private async look(options?: RequestOptions): Promise<PairingState> {
+    const key = keyOf(options);
+    const { connected, loggedIn, jid } = await this.client.session.getStatus(options);
+    if (connected && loggedIn) {
+      this.sessions.delete(key);
+      return { state: "connected", phone: jid.replace(/[:.@].*$/, "") };
+    }
+
+    const now = this.now();
+    const known = this.current(key, now);
+    if (connected) {
+      const session = known ?? this.open(key, now);
+      session.seenAt = now;
+      return this.showing(session, await this.qrCode(options));
+    }
+    if (known && now - known.seenAt < GRACE_MS) return this.showing(known);
+
+    try {
+      await this.client.session.connect({ Subscribe: this.events, Immediate: true }, options);
+    } catch (error) {
+      const reason = error instanceof WuzapiError ? error.message : "";
+      if (/session is active/i.test(reason)) return this.restart(key, known, options);
+      // It opened between the two calls, so there is one to show.
+      if (!/already connected/i.test(reason)) throw error;
+    }
+    return this.showing(this.open(key, now));
+  }
+
+  /** wuzapi still holds an old session, often of a phone that is gone. End it, and open on the next read. */
+  private async restart(
+    key: string,
+    known: Session | undefined,
+    options?: RequestOptions
+  ): Promise<PairingState> {
+    const restarts = (known?.restarts ?? 0) + 1;
+    if (restarts > MAX_RESTARTS) {
+      this.sessions.delete(key);
+      throw new PairingError("stuck", "wuzapi is still closing the old session. Try again in a minute.");
+    }
+    await this.client.session.disconnect(false, options).catch(() => {});
+    const now = this.now();
+    const session = { startedAt: now, seenAt: now - GRACE_MS, restarts };
+    this.sessions.set(key, session);
+    return this.showing(session);
+  }
+
+  private async askCode(phone: string, options?: RequestOptions): Promise<{ linkingCode: string }> {
+    const digits = phone.replace(/\D/g, "");
+    if (!/^[1-9]\d{7,14}$/.test(digits))
+      throw new PairingError("phone", "Send the full phone number, with its country code.");
+
+    const key = keyOf(options);
+    const now = this.now();
+    const saved = this.codes.get(key);
+    const codes =
+      saved && now - saved.since < CODE_WINDOW_MS ? saved : { since: now, asked: 0, waitUntil: 0 };
+    const until = codes.asked < MAX_CODES ? codes.waitUntil : codes.since + CODE_WINDOW_MS;
+    if (until > now)
+      throw new PairingError(
+        "wait",
+        "WhatsApp limits how many linking codes a phone gets. Wait, or scan the QR code.",
+        Math.ceil((until - now) / 1000)
+      );
+    // Asked too early, WhatsApp refuses and the try is lost.
+    if (!(await this.qrCode(options)))
+      throw new PairingError("not-ready", "Wait for the QR code, then ask for a linking code.");
+
+    const count = (gap: number): void => {
+      codes.asked++;
+      codes.waitUntil = now + gap;
+      this.codes.set(key, codes);
+    };
+    try {
+      const { LinkingCode } = await this.client.session.pairPhone(digits, options);
+      count(CODE_GAP_MS * (codes.asked + 1));
+      return { linkingCode: LinkingCode };
+    } catch (error) {
+      const status = error instanceof WuzapiError ? error.code : 0;
+      if (status >= 400 && status < 500)
+        count(status === 429 ? REFUSED_GAP_MS : CODE_GAP_MS * (codes.asked + 1));
+      throw error;
+    }
+  }
+
+  /** Empty when there is none: just opened, just scanned, or already over. The next read knows more. */
+  private async qrCode(options?: RequestOptions): Promise<string> {
+    return this.client.session.getQRCode(options).then(
+      ({ QRCode }) => QRCode,
+      () => ""
+    );
+  }
+
+  private open(key: string, now: number): Session {
+    const session = { startedAt: now, seenAt: now, restarts: 0 };
+    this.sessions.set(key, session);
+    return session;
+  }
+
+  /** The session that may still be running. A scan in the last seconds logs in after the codes end. */
+  private current(key: string, now: number): Session | undefined {
+    const session = this.sessions.get(key);
+    if (session && now - session.startedAt >= SESSION_MS && now - session.seenAt >= GRACE_MS) {
+      this.sessions.delete(key);
+      return undefined;
+    }
+    return session;
+  }
+
+  private showing(session: Session, qrCode = ""): PairingState {
+    const left = session.startedAt + SESSION_MS - this.now();
+    return {
+      state: "pairing",
+      ...(qrCode && { qrCode }),
+      secondsLeft: Math.max(0, Math.ceil(left / 1000)),
+    };
+  }
+}
+
+const keyOf = (options?: RequestOptions): string => options?.token ?? "";

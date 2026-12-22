@@ -38,7 +38,7 @@
     "release:minor": "bun pm version minor && bun publish",
     "release:major": "bun pm version major && bun publish",
     "release": "bun publish",
-    "test": "bun check_response_handling.ts && bun check_guard.ts",
+    "test": "bun check_response_handling.ts && bun check_pairing.ts && bun check_guard.ts",
     "panel": "vite -c vite.panel.config.ts"
   },
   "keywords": [
