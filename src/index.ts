@@ -4,6 +4,10 @@ export { WuzapiClient } from "./wuzapi-client.js";
 // Error classes
 export { WuzapiError } from "./client.js";
 
+// Linking a phone
+export { Pairing, PairingError } from "./pairing.js";
+export type { PairingOptions, PairingState } from "./pairing.js";
+
 // All types
 export * from "./types/index.js";
 

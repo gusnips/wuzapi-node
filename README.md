@@ -76,6 +76,44 @@ console.log("Scan this QR code:", qr.QRCode);
 await client.session.pairPhone("5491155554444");
 ```
 
+### Show the QR code in your app
+
+`getQRCode()` gives you one image, and WhatsApp replaces it every 20 seconds. `Pairing` follows it for you. Put this behind a route of your own server, and call the route every 3 seconds while the screen is open:
+
+```typescript
+import { Pairing, WuzapiClient } from "wuzapi";
+
+const client = new WuzapiClient({ apiUrl: "http://localhost:8080", token: "your-token" });
+const pairing = new Pairing(client);
+
+app.post("/whatsapp/pair", async (req, res) => res.json(await pairing.read()));
+```
+
+The first call opens the session. Every call answers with what to show now:
+
+```typescript
+{ state: "pairing", secondsLeft: 158 }                                  // no code yet, or just scanned
+{ state: "pairing", qrCode: "data:image/png;base64,…", secondsLeft: 155 } // put it in an <img>
+{ state: "connected", phone: "5511999998888" }                          // done
+```
+
+- Stop calling at `secondsLeft: 0` and show a button. The next call opens a new session.
+- The code goes away for a few seconds after a scan, while WhatsApp logs the number in. Say "connecting", not "failed".
+- Create one `Pairing` and keep it. It remembers the open session, so two open tabs share it.
+- Only show this to the owner of the number. Whoever scans the code links their phone to your app.
+
+For someone who can't scan, ask for a code to type on the phone. It works while a QR code is up:
+
+```typescript
+const { linkingCode } = await pairing.code("5511999998888");
+```
+
+WhatsApp gives out about five of these codes in 30 minutes, so `Pairing` stops at three. When it can't go on it throws a `PairingError`, and its `reason` is `"phone"`, `"not-ready"`, `"wait"` (with `retryAfter`, in seconds) or `"stuck"`.
+
+One server for many numbers? Pass the token on each call: `pairing.read({ token })`. A number with no events yet needs `new Pairing(client, { events: ["Message"] })`.
+
+In React, `usePairing` and `PairingPanel` from [`@whatsapi.sh/react`](https://www.npmjs.com/package/@whatsapi.sh/react) draw the screen from these answers.
+
 ## 🚦 Guard: space out your messages
 
 WhatsApp blocks numbers that write to many people in a short time. The guard is

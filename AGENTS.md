@@ -20,14 +20,14 @@ bun install
 bun run lint          # oxlint src panel/src
 bun run lint:fix
 bun run typecheck     # tsc --noEmit — the primary correctness gate
-bun run test          # bun check_response_handling.ts && bun check_guard.ts
+bun run test          # the three check_*.ts scripts, one after the other
 bun run build         # client + guard, then the panel, then the declarations
 bun run panel         # the panel with hot reload
 node check_endpoints.js   # diff openapi-spec.yml against implemented routes
 bun run release:patch     # bun pm version patch && bun publish
 ```
 
-**There is no test framework, and none should be added.** `typecheck` + `lint` carry most of the weight. `bun run test` runs two dependency-free scripts that use `node:assert` against a throwaway `node:http` server: `check_response_handling.ts` for `BaseClient` and `check_guard.ts` for the guard — follow that shape for any new check. `lint`, `typecheck`, and `test` all run on `prepublishOnly`.
+**There is no test framework, and none should be added.** `typecheck` + `lint` carry most of the weight. `bun run test` runs three dependency-free scripts that use `node:assert` against a throwaway `node:http` server: `check_response_handling.ts` for `BaseClient`, `check_pairing.ts` for `Pairing` and `check_guard.ts` for the guard — follow that shape for any new check. `lint`, `typecheck`, and `test` all run on `prepublishOnly`.
 
 ## Architecture
 
