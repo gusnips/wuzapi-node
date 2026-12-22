@@ -1282,7 +1282,8 @@ All webhook payloads follow this structure:
 {
   "event": { /* Event-specific data */ },
   "type": "Message",  // Event type from the list above
-  "token": "YOUR_TOKEN",  // Your authentication token
+  "userID": "16a75d...",  // The WuzAPI user the event belongs to
+  "instanceName": "Support",  // That user's name
 
   // Optional media fields (when media is involved)
   "s3": {

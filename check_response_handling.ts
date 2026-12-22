@@ -12,6 +12,7 @@ import { createServer } from "http";
 import type { AddressInfo } from "net";
 import { BaseClient, WuzapiError } from "./src/client.js";
 import type { RequestOptions } from "./src/types/common.js";
+import { isValidWebhookPayload } from "./src/types/webhook.js";
 
 let next: { status: number; body: unknown } = { status: 200, body: {} };
 let requestCount = 0;
@@ -139,6 +140,12 @@ await check("an admin module never falls back to the user token", async () => {
     "No admin token provided. Set `adminToken` in the client config, or pass `{ token }` in the request options."
   );
   assert.strictEqual(requestCount, before, "no request should have been sent");
+});
+
+await check("an event as WuzAPI posts it is a valid payload", async () => {
+  const event = { type: "Message", event: {}, userID: "u1", instanceName: "Support" };
+  assert.strictEqual(isValidWebhookPayload(event), true);
+  assert.strictEqual(isValidWebhookPayload({ type: "Message" }), false);
 });
 
 server.close();

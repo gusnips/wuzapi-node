@@ -115,7 +115,12 @@ export interface S3MediaInfo {
 export interface WebhookPayloadBase<T = unknown> {
   event: T;
   type: string;
-  token: string;
+  /** The wuzapi user the event belongs to. */
+  userID?: string;
+  /** That user's name. */
+  instanceName?: string;
+  /** Current servers don't send it. */
+  token?: string;
   state?: string; // Optional state field (e.g., "Read" or "Delivered" for ReadReceipt events)
 }
 
@@ -759,7 +764,7 @@ export function hasBothMedia(
   return hasS3Media(payload) && hasBase64Media(payload);
 }
 
-// Helper type guard to check if payload has token (all webhook payloads should)
+// Helper type guard to check that a body is an event
 export function isValidWebhookPayload(
   payload: unknown,
 ): payload is WebhookPayloadBase {
@@ -767,8 +772,7 @@ export function isValidWebhookPayload(
     typeof payload === "object" &&
     payload !== null &&
     "event" in payload &&
-    "type" in payload &&
-    "token" in payload
+    "type" in payload
   );
 }
 
