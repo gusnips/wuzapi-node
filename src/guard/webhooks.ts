@@ -21,7 +21,7 @@ import {
   readReceipt,
   receiptKey,
 } from "../read-event.js";
-import { callerOf, done, refuse } from "./answer.js";
+import { Refused, answering, bodyOf, callerOf, done } from "./codes.js";
 import { object, parseObject, text } from "./events.js";
 import { BadAddress, findTarget, post } from "./post.js";
 import { transaction } from "./transaction.js";
@@ -161,7 +161,7 @@ export interface Webhooks {
   /** Sends what is due. Call it every second. */
   tick(): Promise<void>;
   /** The number is gone from wuzapi. */
-  remove(userId: string): void;
+  forget(userId: string): void;
 }
 
 const whole = (value: unknown): number | null => (typeof value === "number" ? value : null);
@@ -486,16 +486,20 @@ export function createWebhooks(host: GuardHost, options: WebhooksOptions = {}): 
     }
   }
 
-  async function save(id: string, token: string, request: Request): Promise<Response> {
-    const bad = (error: string): Response => refuse(400, "bad_request", error);
-    const body = parseObject(await request.text());
-    if (!body) return bad('Send JSON, like {"Url":"https://example.com/whatsapp"}.');
-    const fields = ["Url", "Events", "RotateSecret"];
-    const unknown = Object.keys(body).find((name) => !fields.includes(name));
-    if (unknown) return bad(`Unknown field: ${unknown}. Use ${fields.join(", ")}.`);
-    const { Url, Events, RotateSecret = false } = body;
-    if (typeof Url !== "string") return bad("Url is missing.");
-    if (typeof RotateSecret !== "boolean") return bad("RotateSecret must be true or false.");
+  async function save(request: Request): Promise<Response> {
+    const { id, token } = await callerOf(host, request);
+    const {
+      Url,
+      Events,
+      RotateSecret = false,
+    } = await bodyOf(request, ["Url", "Events", "RotateSecret"]);
+    if (typeof Url !== "string")
+      throw new Refused(
+        "bad_request",
+        "Url is missing. Use one like https://example.com/whatsapp."
+      );
+    if (typeof RotateSecret !== "boolean")
+      throw new Refused("bad_request", "RotateSecret must be true or false.");
     const names: readonly string[] = APP_EVENTS;
     const valid = (name: unknown): name is AppEventType =>
       typeof name === "string" && names.includes(name);
@@ -503,7 +507,8 @@ export function createWebhooks(host: GuardHost, options: WebhooksOptions = {}): 
       Events !== undefined &&
       !(Array.isArray(Events) && Events.length > 0 && Events.every(valid))
     )
-      return bad(
+      throw new Refused(
+        "bad_request",
         `Events must be a list with any of these: ${names.join(", ")}. Leave it out for all.`
       );
 
@@ -511,7 +516,7 @@ export function createWebhooks(host: GuardHost, options: WebhooksOptions = {}): 
     try {
       url = (await findTarget(Url, network)).url.toString();
     } catch (error) {
-      if (error instanceof BadAddress) return refuse(400, "bad_address", error.message);
+      if (error instanceof BadAddress) throw new Refused("bad_request", error.message);
       throw error;
     }
     const { phone, state } = lineOf(id);
@@ -530,26 +535,29 @@ export function createWebhooks(host: GuardHost, options: WebhooksOptions = {}): 
     return done({ ...(hook && view(id, hook)), ...(fresh && { Secret: fresh }) });
   }
 
+  async function show(request: Request): Promise<Response> {
+    const { id } = await callerOf(host, request);
+    const hook = hookOf(id);
+    return done(hook && view(id, hook));
+  }
+
+  async function remove(request: Request): Promise<Response> {
+    const { id } = await callerOf(host, request);
+    const { changes } = db.prepare("DELETE FROM webhooks WHERE number_id = ?").run(id);
+    db.prepare("DELETE FROM webhook_events WHERE number_id = ?").run(id);
+    return done({ Deleted: Number(changes) > 0 });
+  }
+
+  const routes: Record<string, (request: Request) => Promise<Response>> = {
+    PUT: save,
+    GET: show,
+    DELETE: remove,
+  };
+
   return {
     async handle(request, path) {
-      if (path !== "/webhook") return null;
-      const caller = await callerOf(host, request);
-      if (caller instanceof Response) return caller;
-      const { id, token } = caller;
-      switch (request.method) {
-        case "PUT":
-          return save(id, token, request);
-        case "GET": {
-          const hook = hookOf(id);
-          return done(hook && view(id, hook));
-        }
-        case "DELETE":
-          for (const table of ["webhooks", "webhook_events"])
-            db.prepare(`DELETE FROM ${table} WHERE number_id = ?`).run(id);
-          return done({ Details: "Deleted" });
-        default:
-          return refuse(405, "bad_method", "Use PUT, GET or DELETE.");
-      }
+      const route = path === "/webhook" && routes[request.method];
+      return route ? answering(() => route(request)) : null;
     },
 
     onRawEvent(userId, _contentType, raw) {
@@ -612,7 +620,7 @@ export function createWebhooks(host: GuardHost, options: WebhooksOptions = {}): 
       await Promise.all(due.map((row) => drain(text(row.number_id))));
     },
 
-    remove(userId) {
+    forget(userId) {
       for (const table of ["webhooks", "webhook_events", "webhook_numbers", "webhook_lids"])
         db.prepare(`DELETE FROM ${table} WHERE number_id = ?`).run(userId);
     },

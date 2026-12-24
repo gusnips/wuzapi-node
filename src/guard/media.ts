@@ -6,7 +6,7 @@
  * never leave the guard.
  */
 import { MEDIA_TTL_MS, filesInSync, parseRawEvent, readMessage } from "../read-event.js";
-import { callerOf, done, refuse } from "./answer.js";
+import { Refused, answering, callerOf, done } from "./codes.js";
 import { object, parseObject, text } from "./events.js";
 import { transaction } from "./transaction.js";
 import type { MediaRef } from "../read-event.js";
@@ -33,8 +33,20 @@ export interface Media {
   /** Give it every event wuzapi posts. It throws when it could not save, so wuzapi can send the event again. */
   onRawEvent(userId: string, contentType: string, raw: string): void;
   /** The number is gone from wuzapi. */
-  remove(userId: string): void;
+  forget(userId: string): void;
 }
+
+/** Why a file can't come, beside the names every route shares. `gone` and `too_large` are final. */
+const NO_FILE = { gone: 410, too_large: 413, not_fetched: 502 } as const;
+
+function noFile(name: keyof typeof NO_FILE, error: string): Response {
+  const code = NO_FILE[name];
+  return Response.json({ code, error, data: { Code: name }, success: false }, { status: code });
+}
+
+/** The sender chose this value, and wuzapi crashes on one without exactly one slash. */
+const mimeOf = (value: unknown): string =>
+  /^[^/]+\/[^/]+$/.test(text(value)) ? text(value) : "application/octet-stream";
 
 /** The body as text, or null when it is longer than it may be. A sender can lie about a file's size. */
 async function readUpTo(response: Response, limit: number): Promise<string | null> {
@@ -71,32 +83,41 @@ export function createMedia(host: GuardHost): Media {
   };
 
   const tooLarge = (): Response =>
-    refuse(
-      413,
+    noFile(
       "too_large",
       `The file is over ${MAX_MEDIA_BYTES / 1024 / 1024} MB, the most the guard fetches.`
     );
-  const unavailable = (): Response =>
-    refuse(502, "unavailable", "wuzapi did not hand over the file. Try again in a minute.");
+  const notFetched = (why: string): Response => {
+    host.log(`wuzapi gave no file: ${why}`);
+    return noFile("not_fetched", "wuzapi did not hand over the file. Try again in a minute.");
+  };
 
-  async function fetchFile(token: string, id: string, ref: Json): Promise<Response> {
+  /** Answers what wuzapi's own download routes answer, and the file's name when it has one. */
+  async function fetchFile(request: Request, id: string): Promise<Response> {
+    const caller = await callerOf(host, request);
+    const ref = find(caller.id, id);
+    if (!ref)
+      throw new Refused(
+        "not_found",
+        "The guard knows no file for this message. It can fetch files for 30 days after they arrive."
+      );
     if (Number(ref.bytes ?? 0) > MAX_MEDIA_BYTES) return tooLarge();
+    const Mimetype = mimeOf(ref.mimeType);
     let raw: string | null;
     try {
-      const response = await host.call(`/chat/download${text(ref.kind)}`, token, {
+      const response = await host.call(`/chat/download${text(ref.kind)}`, caller.token, {
         // WhatsApp's address for the file is the path. wuzapi never reads the full URL.
         Url: "",
         DirectPath: ref.directPath,
         MediaKey: ref.mediaKey,
-        Mimetype: text(ref.mimeType),
+        Mimetype,
         FileEncSHA256: ref.fileEncSha256,
         FileSHA256: ref.fileSha256,
         FileLength: ref.bytes ?? 0,
       });
       raw = await readUpTo(response, MAX_ANSWER_BYTES);
     } catch (error) {
-      host.log(`The file of ${id} did not come: ${String(error)}`);
-      return unavailable();
+      return notFetched(String(error));
     }
     if (raw === null) return tooLarge();
 
@@ -104,45 +125,26 @@ export function createMedia(host: GuardHost): Media {
     const error = text(envelope?.error);
     // WhatsApp's servers answer these three once they no longer have the file, so another try never helps.
     if (/download failed with status code (403|404|410)\b/.test(error))
-      return refuse(410, "gone", "WhatsApp no longer has this file.");
+      return noFile("gone", "WhatsApp no longer has this file.");
     if (/no session|websocket not connected|not logged in/i.test(error))
-      return refuse(
-        503,
-        "offline",
+      throw new Refused(
+        "unavailable",
         "The number is offline, so the file can't be fetched. Try again once it is back."
       );
-    const file = object(envelope?.data);
-    const [head = "", base64 = ""] = text(file.Data).split(";base64,", 2);
-    if (!head.startsWith("data:") || !base64) {
-      host.log(`wuzapi gave no file for ${id}: ${error || "its answer had none"}`);
-      return unavailable();
-    }
-    const bytes = Buffer.byteLength(base64, "base64");
-    if (bytes > MAX_MEDIA_BYTES) return tooLarge();
-    return done({
-      Id: id,
-      MimeType: text(ref.mimeType) || text(file.Mimetype) || "application/octet-stream",
-      FileName: text(ref.fileName) || null,
-      Bytes: bytes,
-      Base64: base64,
-    });
+    const { Data } = object(envelope?.data);
+    const [head = "", base64 = ""] = text(Data).split(";base64,", 2);
+    if (!head.startsWith("data:") || !base64)
+      return notFetched(error || "there was none in its answer");
+    if (Buffer.byteLength(base64, "base64") > MAX_MEDIA_BYTES) return tooLarge();
+    const FileName = text(ref.fileName);
+    return done({ Data, Mimetype, ...(FileName && { FileName }) });
   }
 
   return {
     async handle(request, path) {
       const [, id] = /^\/media\/([^/]+)$/.exec(path) ?? [];
-      if (!id) return null;
-      if (request.method !== "GET") return refuse(405, "bad_method", "Use GET.");
-      const caller = await callerOf(host, request);
-      if (caller instanceof Response) return caller;
-      const ref = find(caller.id, id);
-      if (!ref)
-        return refuse(
-          404,
-          "not_found",
-          "The guard knows no file for this message. It can fetch files for 30 days after they arrive."
-        );
-      return fetchFile(caller.token, id, ref);
+      if (!id || request.method !== "GET") return null;
+      return answering(() => fetchFile(request, id));
     },
 
     onRawEvent(userId, _contentType, raw) {
@@ -161,7 +163,7 @@ export function createMedia(host: GuardHost): Media {
       db.prepare("DELETE FROM media WHERE at <= ?").run(now - MEDIA_TTL_MS);
     },
 
-    remove(userId) {
+    forget(userId) {
       db.prepare("DELETE FROM media WHERE number_id = ?").run(userId);
     },
   };
