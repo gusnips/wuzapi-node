@@ -234,8 +234,9 @@ await client.guard.cancel(sent.Id); // take it out of the queue
 ```
 
 It also sends and checks login codes (`sendCode`, `checkCode`), sets where the
-number's events go (`setWebhook`, `getWebhook`, `deleteWebhook`) and gets the
-file of a message (`media`).
+number's events go (`setWebhook`, `getWebhook`, `deleteWebhook`), sends the
+phone sign-in codes of a Supabase project (`setSupabaseHook`, `getSupabaseHook`,
+`deleteSupabaseHook`) and gets the file of a message (`media`).
 
 When the guard says no, the call throws a `WuzapiError`. `guardRefusal` reads
 the reason and how many seconds to wait:
@@ -1220,6 +1221,11 @@ await client.guard.checkCode("5491155554444", "123456"); // throws when the code
 const { Secret } = await client.guard.setWebhook({ Url: "https://example.com/whatsapp" });
 const webhook = await client.guard.getWebhook(); // null when there is none
 await client.guard.deleteWebhook();
+
+// Supabase sends its phone sign-in codes through this number. Url and Secret go in its Send SMS hook
+const hook = await client.guard.setSupabaseHook({ Template: "{code} is your code." });
+await client.guard.getSupabaseHook(); // null when there is none
+await client.guard.deleteSupabaseHook();
 
 // The file of a message, as base64
 const { Base64, MimeType } = await client.guard.media("message-id");

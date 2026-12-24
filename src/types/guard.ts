@@ -74,9 +74,12 @@ export interface CancelGuardMessageResponse {
 export interface SendCodeRequest {
   /** With its country code. */
   Phone: string;
-  /** The message. It must have `{code}`; `{minutes}` becomes how long the code lasts. */
+  /**
+   * The message, up to 1000 characters. It must have `{code}`; `{minutes}` becomes how long the
+   * code lasts.
+   */
   Template?: string;
-  /** How many digits the code has. */
+  /** How many digits the code has, from 4 to 10. Left out, 6. */
   Length?: number;
   /** Return the code too, for an app that checks it by itself. */
   Reveal?: boolean;
@@ -127,8 +130,34 @@ export interface SetGuardWebhookResponse extends GuardWebhook {
   Secret?: string;
 }
 
-export interface DeleteGuardWebhookResponse {
-  Details: string;
+/** For the webhook and for the Supabase hook. */
+export interface DeleteGuardHookResponse {
+  /** False when there was none. */
+  Deleted: boolean;
+}
+
+/** The hook that sends a Supabase project's phone sign-in codes over WhatsApp. */
+export interface GuardSupabaseHook {
+  /** Goes in Supabase, as the address of its Send SMS hook. */
+  Url: string;
+  /** Says whether a code would go out right now. It takes no token, so a web page can read it. */
+  StatusUrl: string;
+  Template: string;
+}
+
+export interface SetGuardSupabaseHookRequest {
+  /**
+   * The message, with `{code}` in it. Null goes back to the default, and left out it stays as it
+   * is. It can't have `{minutes}`, because Supabase decides how long its code lasts.
+   */
+  Template?: string | null;
+  /** Makes a new secret. The answer has it, and the old one still works for 24 hours. */
+  RotateSecret?: boolean;
+}
+
+export interface SetGuardSupabaseHookResponse extends GuardSupabaseHook {
+  /** Goes in Supabase too. It comes only the first time and when you rotate it, so keep it. */
+  Secret?: string;
 }
 
 export interface GuardMedia {
@@ -141,10 +170,44 @@ export interface GuardMedia {
   Base64: string;
 }
 
+/**
+ * - `bad_request`: a field is missing, wrong or unknown. The message says which.
+ * - `bad_phone`: not a phone number with its country code.
+ * - `not_on_whatsapp`: that phone has no WhatsApp.
+ * - `unauthorized`: WuzAPI doesn't know the token.
+ * - `not_found`: there is nothing with that id.
+ * - `code_just_sent`: this phone got a code less than a minute ago.
+ * - `wrong_code`: the code is wrong, expired or already used.
+ * - `daily_limit`: the number wrote to all the new people it can today.
+ * - `not_sent`: the message didn't leave.
+ * - `unavailable`: the number is offline, or WuzAPI didn't answer.
+ * - `may_have_arrived`: nobody knows whether the message left, so look before you send it again.
+ * - `bad_address`: the guard may not send events to that URL.
+ * - `offline`: the number is offline, so the file can't be fetched now.
+ * - `too_large`: the file is over 16 MB.
+ * - `gone`: WhatsApp no longer has the file.
+ */
+export type GuardRefusalCode =
+  | "bad_request"
+  | "bad_phone"
+  | "not_on_whatsapp"
+  | "unauthorized"
+  | "not_found"
+  | "code_just_sent"
+  | "wrong_code"
+  | "daily_limit"
+  | "not_sent"
+  | "unavailable"
+  | "may_have_arrived"
+  | "bad_address"
+  | "offline"
+  | "too_large"
+  | "gone";
+
 /** Why the guard said no. The names don't change, so an app can branch on them. */
 export interface GuardRefusal {
-  /** For example `daily_limit`, `code_just_sent`, `wrong_code` or `not_on_whatsapp`. */
-  Code: string;
+  /** One of the known names, or one that a newer guard added. */
+  Code: GuardRefusalCode | (string & {});
   /** Seconds to wait before another try, when waiting helps. */
   RetryAfter?: number;
 }

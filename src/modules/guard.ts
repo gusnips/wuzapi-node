@@ -3,15 +3,18 @@ import type { RequestOptions } from "../types/common.js";
 import type {
   CancelGuardMessageResponse,
   CheckCodeResponse,
-  DeleteGuardWebhookResponse,
+  DeleteGuardHookResponse,
   GuardMedia,
   GuardMessage,
   GuardMessageStatus,
   GuardNumber,
   GuardRefusal,
+  GuardSupabaseHook,
   GuardWebhook,
   SendCodeRequest,
   SendCodeResponse,
+  SetGuardSupabaseHookRequest,
+  SetGuardSupabaseHookResponse,
   SetGuardWebhookRequest,
   SetGuardWebhookResponse,
   UpdateGuardNumberRequest,
@@ -118,8 +121,32 @@ export class GuardModule extends BaseClient {
   /**
    * Stop sending events
    */
-  async deleteWebhook(options?: RequestOptions): Promise<DeleteGuardWebhookResponse> {
-    return this.delete<DeleteGuardWebhookResponse>("/guard/webhook", options);
+  async deleteWebhook(options?: RequestOptions): Promise<DeleteGuardHookResponse> {
+    return this.delete<DeleteGuardHookResponse>("/guard/webhook", options);
+  }
+
+  /**
+   * The hook that sends a Supabase project's phone sign-in codes. Null when there is none
+   */
+  async getSupabaseHook(options?: RequestOptions): Promise<GuardSupabaseHook | null> {
+    return this.get<GuardSupabaseHook | null>("/guard/supabase", options);
+  }
+
+  /**
+   * Create or change the Supabase hook. A field left out keeps its value
+   */
+  async setSupabaseHook(
+    request: SetGuardSupabaseHookRequest = {},
+    options?: RequestOptions
+  ): Promise<SetGuardSupabaseHookResponse> {
+    return this.put<SetGuardSupabaseHookResponse>("/guard/supabase", request, options);
+  }
+
+  /**
+   * Remove the Supabase hook
+   */
+  async deleteSupabaseHook(options?: RequestOptions): Promise<DeleteGuardHookResponse> {
+    return this.delete<DeleteGuardHookResponse>("/guard/supabase", options);
   }
 
   /**
