@@ -181,6 +181,8 @@ export interface GuardMedia extends DownloadMediaResponse {
  * - `not_sent`: the message didn't leave.
  * - `unavailable`: the number is offline, or WuzAPI didn't answer.
  * - `may_have_arrived`: nobody knows whether the message left, so look before you send it again.
+ * - `bad_address`: the guard can't send events to that URL. The message says why.
+ * - `bad_method`: the route doesn't take that HTTP method.
  * - `not_fetched`: WuzAPI didn't hand over the file. Try again in a minute.
  * - `too_large`: the file is over 16 MB.
  * - `gone`: WhatsApp no longer has the file.
@@ -197,6 +199,8 @@ export type GuardRefusalCode =
   | "not_sent"
   | "unavailable"
   | "may_have_arrived"
+  | "bad_address"
+  | "bad_method"
   | "not_fetched"
   | "too_large"
   | "gone";
