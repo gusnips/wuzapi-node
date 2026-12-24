@@ -105,14 +105,18 @@ export interface NumberChange {
 export interface AppEventData {
   /** Every message of the number's chats, the ones it sent included: look at `fromMe`. */
   "message.received": ChatMessage;
-  /** A message that waited in the guard's queue has left. `sentFrom` is the number it left from. */
-  "message.sent": { messageId: string; sentFrom: NumberRef };
+  /**
+   * A message that waited in the guard's queue has left. `to` is what your app wrote when
+   * it sent it, and `sentFrom` is the number it left from.
+   */
+  "message.sent": { messageId: string; to: string; sentFrom: NumberRef };
   /**
    * A message that waited in the guard's queue will not leave. `unknown` means it
    * may have arrived: check the chat before you send it again.
    */
   "message.failed": {
     messageId: string;
+    to: string;
     sentFrom: NumberRef;
     status: "failed" | "unknown" | "canceled";
     error: string | null;

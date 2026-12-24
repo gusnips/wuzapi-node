@@ -8,6 +8,7 @@
 import { MEDIA_TTL_MS, filesInSync, parseRawEvent, readMessage } from "../read-event.js";
 import { Refused, answering, callerOf, done } from "./codes.js";
 import { object, parseObject, text } from "./events.js";
+import { refuse } from "./refuse.js";
 import { transaction } from "./transaction.js";
 import type { MediaRef } from "../read-event.js";
 import type { GuardHost } from "./host.js";
@@ -34,14 +35,6 @@ export interface Media {
   onRawEvent(userId: string, contentType: string, raw: string): void;
   /** The number is gone from wuzapi. */
   forget(userId: string): void;
-}
-
-/** Why a file can't come, beside the names every route shares. `gone` and `too_large` are final. */
-const NO_FILE = { gone: 410, too_large: 413, not_fetched: 502 } as const;
-
-function noFile(name: keyof typeof NO_FILE, error: string): Response {
-  const code = NO_FILE[name];
-  return Response.json({ code, error, data: { Code: name }, success: false }, { status: code });
 }
 
 /** The sender chose this value, and wuzapi crashes on one without exactly one slash. */
@@ -83,14 +76,34 @@ export function createMedia(host: GuardHost): Media {
   };
 
   const tooLarge = (): Response =>
-    noFile(
+    refuse(
       "too_large",
       `The file is over ${MAX_MEDIA_BYTES / 1024 / 1024} MB, the most the guard fetches.`
     );
-  const notFetched = (why: string): Response => {
-    host.log(`wuzapi gave no file: ${why}`);
-    return noFile("not_fetched", "wuzapi did not hand over the file. Try again in a minute.");
-  };
+
+  /** wuzapi's answer, or null when it is longer than a file may be. */
+  async function download(token: string, file: Json): Promise<string | null> {
+    try {
+      const response = await host.call(`/chat/download${text(file.kind)}`, token, {
+        // WhatsApp's address for the file is the path. wuzapi never reads the full URL.
+        Url: "",
+        DirectPath: file.directPath,
+        MediaKey: file.mediaKey,
+        Mimetype: file.mimeType,
+        FileEncSHA256: file.fileEncSha256,
+        FileSHA256: file.fileSha256,
+        FileLength: file.bytes ?? 0,
+      });
+      // wuzapi has no 502 of its own. This is the guard's answer for a wuzapi it can't reach.
+      if (response.status !== 502) return await readUpTo(response, MAX_ANSWER_BYTES);
+    } catch (error) {
+      host.log(`The file of ${text(file.id)} did not come: ${String(error)}`);
+    }
+    throw new Refused(
+      "unavailable",
+      "wuzapi did not answer. Check that it is running, then try again."
+    );
+  }
 
   /** Answers what wuzapi's own download routes answer, and the file's name when it has one. */
   async function fetchFile(request: Request, id: string): Promise<Response> {
@@ -103,38 +116,25 @@ export function createMedia(host: GuardHost): Media {
       );
     if (Number(ref.bytes ?? 0) > MAX_MEDIA_BYTES) return tooLarge();
     const Mimetype = mimeOf(ref.mimeType);
-    let raw: string | null;
-    try {
-      const response = await host.call(`/chat/download${text(ref.kind)}`, caller.token, {
-        // WhatsApp's address for the file is the path. wuzapi never reads the full URL.
-        Url: "",
-        DirectPath: ref.directPath,
-        MediaKey: ref.mediaKey,
-        Mimetype,
-        FileEncSHA256: ref.fileEncSha256,
-        FileSHA256: ref.fileSha256,
-        FileLength: ref.bytes ?? 0,
-      });
-      raw = await readUpTo(response, MAX_ANSWER_BYTES);
-    } catch (error) {
-      return notFetched(String(error));
-    }
+    const raw = await download(caller.token, { ...ref, id, mimeType: Mimetype });
     if (raw === null) return tooLarge();
 
     const envelope = parseObject(raw);
     const error = text(envelope?.error);
     // WhatsApp's servers answer these three once they no longer have the file, so another try never helps.
     if (/download failed with status code (403|404|410)\b/.test(error))
-      return noFile("gone", "WhatsApp no longer has this file.");
+      return refuse("gone", "WhatsApp no longer has this file.");
     if (/no session|websocket not connected|not logged in/i.test(error))
       throw new Refused(
         "unavailable",
-        "The number is offline, so the file can't be fetched. Try again once it is back."
+        "The number is not connected to WhatsApp, so the file can't be fetched. Try again once it is back."
       );
     const { Data } = object(envelope?.data);
     const [head = "", base64 = ""] = text(Data).split(";base64,", 2);
-    if (!head.startsWith("data:") || !base64)
-      return notFetched(error || "there was none in its answer");
+    if (!head.startsWith("data:") || !base64) {
+      host.log(`wuzapi gave no file for ${id}: ${error || "there was none in its answer"}`);
+      return refuse("not_fetched", "wuzapi did not hand over the file. Try again in a minute.");
+    }
     if (Buffer.byteLength(base64, "base64") > MAX_MEDIA_BYTES) return tooLarge();
     const FileName = text(ref.fileName);
     return done({ Data, Mimetype, ...(FileName && { FileName }) });
@@ -143,7 +143,8 @@ export function createMedia(host: GuardHost): Media {
   return {
     async handle(request, path) {
       const [, id] = /^\/media\/([^/]+)$/.exec(path) ?? [];
-      if (!id || request.method !== "GET") return null;
+      if (!id) return null;
+      if (request.method !== "GET") return refuse("bad_method", "Use GET.");
       return answering(() => fetchFile(request, id));
     },
 
