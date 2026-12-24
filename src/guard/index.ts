@@ -17,17 +17,20 @@
  *
  * The guard also brings back a number that lost its connection, and tells the owner
  * when it can't. It never reconnects one that WhatsApp restricted, that left the
- * phone's linked devices, or that someone disconnected on purpose.
+ * phone's linked devices, that someone disconnected on purpose, or that nobody uses
+ * through the guard.
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { list, object, parseEvent, parseObject, text } from "./events.js";
+import { neverOpened, readOutcome, unanswered } from "./outcome.js";
 import {
   gapMs,
   GIVE_UP_MS,
   GRACE_MS,
+  isAge,
   isProxy,
   localDay,
   msToMidnight,
@@ -46,15 +49,18 @@ import {
   GuardStore,
   isMessageStatus,
   MESSAGE_STATUSES,
+  NO_END,
   PHONE_CHANGED,
   SENDER_REMOVED,
   STOPPED_HALFWAY,
 } from "./store.js";
-import type { DatabaseSync } from "node:sqlite";
 import type { DownReason, GuardEvent, Json } from "./events.js";
+import type { GuardAddon, GuardHost, MessageOutcome } from "./host.js";
+import type { Outcome } from "./outcome.js";
 import type { MessageRow, MessageView, NumberRow } from "./store.js";
 
 export type { DownReason } from "./events.js";
+export type { GuardAddon, GuardHost, MessageOutcome } from "./host.js";
 export type { MessageStatus } from "./store.js";
 export type { NumberAge, NumberSettings } from "./policy.js";
 
@@ -83,7 +89,8 @@ export interface GuardOptions {
 export interface NumberNotice {
   /**
    * - `down`: it lost the connection more than five minutes ago. The guard keeps trying for a day.
-   * - `restricted`: WhatsApp locked it. Check the phone, then connect it again by hand.
+   * - `restricted`: WhatsApp locked it. Check the phone, then connect it again by hand. With
+   *   the reason `reachout_timelock` it is still connected, and only can't write first to people.
    * - `logged_out`: it is not linked anymore. Someone has to link the phone again.
    * - `up`: it works again.
    */
@@ -92,40 +99,6 @@ export interface NumberNotice {
   /** When it stopped working. `up` has it too, so you can say how long it was out. */
   since: number;
   reason?: DownReason;
-}
-
-/**
- * What became of a message that waited in the queue, for the app that asked for it.
- * @internal
- */
-export interface MessageOutcome {
-  /** The wuzapi user whose app asked. */
-  askedBy: string;
-  /** The wuzapi user that sent it. Another one when a backup did. */
-  numberId: string;
-  messageId: string;
-  /** As the app wrote it. */
-  recipient: string;
-  /** `failed` never left. `unknown` may have arrived. */
-  status: "sent" | "failed" | "unknown";
-  error: string | null;
-  at: number;
-}
-
-/**
- * What the guard lends to the modules beside this file.
- * @internal
- */
-export interface GuardHost {
-  db: DatabaseSync;
-  now(): number;
-  log(line: string): void;
-  /** Whose token this is. `null` when wuzapi doesn't know it. Throws when wuzapi doesn't answer. */
-  whoIs(token: string): Promise<{ id: string } | null>;
-  /** Sends like an app would, with the queue, the limit and the backup. `atOnce` skips the queue. */
-  send(token: string, path: string, body: Json, options: { atOnce: boolean }): Promise<Response>;
-  /** Asks wuzapi as this app: a POST with a body, a GET without. Answers 502 when wuzapi doesn't. */
-  call(path: string, token: string, body?: Json): Promise<Response>;
 }
 
 /** Routes under `/chat/send/` that change an existing message rather than send a new one. */
@@ -152,6 +125,8 @@ const OPENING_MS = 5_000;
 const SWEEP_MS = 2 * 60_000;
 const REMIND_MS = 86_400_000;
 const MESSAGES_PER_ANSWER = 500;
+/** Stands for a person who never wrote to the number. */
+const SOMEONE_NEW = "someone new";
 /** A connection's own headers, and lengths that change when a body is rewritten. */
 const HOP_HEADERS = [
   "connection",
@@ -171,14 +146,9 @@ const FILE_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
-interface Outcome {
-  status: "sent" | "failed" | "unknown";
-  error: string | null;
-  /** The number has no live connection, so nothing left. */
-  offline: boolean;
-  /** WhatsApp itself said no. The attempt counts, or the next one would follow at once. */
-  refused: boolean;
-}
+/** What a send needs to be written to the right address. */
+type Addressee = Pick<MessageRow, "numberId" | "person" | "recipient">;
+
 /** One try at a send. `offline` when the number has no connection, so nothing left. */
 interface Attempt {
   response: Response;
@@ -188,7 +158,7 @@ interface Attempt {
 interface Sender {
   id: string;
   online: boolean;
-  /** It had a phone at some point. Without one, only a backup can send for it. */
+  /** It has a phone. Without one, only a backup can send for it. */
   linked: boolean;
 }
 
@@ -232,13 +202,39 @@ function answer(code: number, body: unknown, headers: Record<string, string> = {
   return Response.json(envelope, { status: code, headers });
 }
 
+/**
+ * Why the guard said no, in wuzapi's error envelope. The sentence can change. The name in
+ * `data.Code` can't, because apps branch on it. It isn't beside `code`: Go and C# read
+ * JSON names without looking at case, and would take one for the other.
+ */
+function refuse(
+  status: number,
+  name: string,
+  error: string,
+  waitMs: number | null = null
+): Response {
+  const seconds = waitMs === null ? null : Math.ceil(waitMs / 1000);
+  const data = { Code: name, ...(seconds !== null && { RetryAfter: seconds }) };
+  return Response.json(
+    { code: status, error, data, success: false },
+    { status, ...(seconds !== null && { headers: { "retry-after": String(seconds) } }) }
+  );
+}
+
 const noMessage = (): Response =>
-  answer(404, "The guard has no message with this Id. Replies go straight to wuzapi.");
+  refuse(
+    404,
+    "not_found",
+    "The guard has no message with this Id. Replies go straight to wuzapi."
+  );
+
+const unauthorized = (): Response =>
+  refuse(401, "unauthorized", "Send the number's wuzapi token in the `token` header.");
 
 const kindOf = (message: MessageRow): string => message.path.slice("/chat/send/".length);
 
 const cantReach = (): Response =>
-  answer(502, "The guard can't reach wuzapi. Check that it is running.");
+  refuse(502, "unavailable", "The guard can't reach wuzapi. Check that it is running.");
 
 /** Go matches JSON names without looking at case, so `phone` and `Phone` are the same field. */
 function fieldName(body: Json, name: string): string {
@@ -344,64 +340,11 @@ const newProxySession = (): string =>
 const sameSecret = (a: string, b: string): boolean =>
   timingSafeEqual(createHash("sha256").update(a).digest(), createHash("sha256").update(b).digest());
 
-/** No connection, or it dropped while whatsmeow was still looking the person up. */
-const OFFLINE =
-  /no session|websocket not connected|not logged in|contain a device JID|disconnected before info query/i;
-/** How wuzapi starts an error that came from the send itself. Any other error is from before it. */
-const ATTEMPTED = /^(error sending|failed to send)\b/i;
-/** What whatsmeow raises inside a send while it still prepares the message. */
-const NEVER_LEFT =
-  /no LID found|failed to (get|fetch|prefetch|marshal)\b|encryption failed|unknown server|must be a user JID/i;
-/** WhatsApp got the message and refused it. 463 is the common one: this number may not write first to that person. */
-const REFUSED = /server returned error \d+/i;
-
-/**
- * Did the message leave? Only an error that proves it didn't counts as `failed`.
- * Anything vaguer may have arrived, and is never sent twice.
- */
-function readOutcome(code: number, raw: string): Outcome {
-  const envelope = parseObject(raw);
-  if (code < 300 && envelope?.success !== false)
-    return { status: "sent", error: null, offline: false, refused: false };
-  const said = text(envelope?.error);
-  const error = said || `wuzapi answered ${code}`;
-  const offline = OFFLINE.test(error);
-  const refused = REFUSED.test(error);
-  const early = said !== "" && !ATTEMPTED.test(said);
-  const failed = code < 500 || early || offline || refused || NEVER_LEFT.test(error);
-  return { status: failed ? "failed" : "unknown", error, offline, refused };
-}
-
-/** The connection never opened, so nothing left. A connection that drops later proves nothing. */
-function neverOpened(error: unknown): boolean {
-  const cause = error instanceof Error ? error.cause : undefined;
-  return [error, cause].some(
-    (reason) =>
-      typeof reason === "object" &&
-      reason !== null &&
-      "code" in reason &&
-      /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ConnectionRefused)$/.test(text(reason.code))
-  );
-}
-
-/** What became of a message when wuzapi gave no answer to read. */
-function unanswered(error: unknown): Outcome {
-  const offline = neverOpened(error);
-  return {
-    status: offline ? "failed" : "unknown",
-    error: `wuzapi did not answer: ${String(error)}`,
-    offline,
-    refused: false,
-  };
-}
-
 export class Guard {
   /** The address wuzapi's `WUZAPI_GLOBAL_WEBHOOK` must point to, after the guard's own host. */
   readonly eventsPath: string;
-  /** @internal For the modules beside this file. */
+  /** @internal What the guard lends to the modules on top of it. */
   readonly host: GuardHost;
-  /** @internal Called once for each message that waited, when it is over. */
-  onOutcome: (outcome: MessageOutcome) => void = () => {};
 
   private readonly url: string;
   private readonly eventsTo: string | undefined;
@@ -416,6 +359,7 @@ export class Guard {
   private readonly tokens = new Map<string, { until: number; sender: Promise<Sender | null> }>();
   private readonly busy = new Set<string>();
   private readonly offlineUntil = new Map<string, number>();
+  private readonly addons: GuardAddon[] = [];
   private readonly panel = new Map<string, { body: Buffer<ArrayBuffer>; type: string }>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private prunedAt = 0;
@@ -459,8 +403,44 @@ export class Guard {
       },
       send: (token, path, body, { atOnce }): Promise<Response> =>
         this.asApp(path, { token, ...(atOnce && { "x-guard": "now" }) }, body),
+      canSend: async (token): Promise<boolean> => {
+        const route = await this.route(token, { to: SOMEONE_NEW });
+        return route !== null && this.writesFirst(route.sender);
+      },
       call: (path, token, body): Promise<Response> => this.asApp(path, { token }, body),
     };
+  }
+
+  /**
+   * Puts a module on top of the guard: its routes, and what it wants to hear about. Build it
+   * with `guard.host`, and add it before the first request.
+   * @internal
+   */
+  use(addon: GuardAddon): this {
+    this.addons.push(addon);
+    return this;
+  }
+
+  private async tickAddon(addon: GuardAddon): Promise<void> {
+    try {
+      await addon.tick?.();
+    } catch (error) {
+      this.log(`A module's turn: ${String(error)}`);
+    }
+  }
+
+  /** One that breaks doesn't stop the guard or the others. False when any of them did. */
+  private tellAddons(what: string, tell: (addon: GuardAddon) => void): boolean {
+    let fine = true;
+    for (const addon of this.addons) {
+      try {
+        tell(addon);
+      } catch (error) {
+        fine = false;
+        this.log(`${what}: ${String(error)}`);
+      }
+    }
+    return fine;
   }
 
   /** The same door the apps use, so a module beside this file gets the same rules. */
@@ -470,7 +450,10 @@ export class Guard {
         method: body ? "POST" : "GET",
         headers: { ...headers, ...(body && { "content-type": "application/json" }) },
         ...(body && { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+        // A file takes as long as its size.
+        signal: AbortSignal.timeout(
+          path.startsWith("/chat/download") ? SEND_TIMEOUT_MS : CALL_TIMEOUT_MS
+        ),
       })
     );
   }
@@ -502,6 +485,7 @@ export class Guard {
     for (const message of this.unheard.splice(0)) this.tellAsker(message, "unknown", STOPPED_HALFWAY);
     await Promise.all([
       this.keepUp(now),
+      ...this.addons.map((addon) => this.tickAddon(addon)),
       ...this.store.numbersWaiting().map((id) => this.drain(id)),
     ]);
   }
@@ -582,9 +566,11 @@ export class Guard {
     if (request.signal.aborted && !slow) return answer(499, "The app closed the connection.");
     this.log(`wuzapi did not answer ${url.pathname}: ${String(error)}`);
     if (neverOpened(error)) return cantReach();
-    if (!isSendRoute(url.pathname)) return answer(502, "wuzapi stopped answering. Try again.");
-    return answer(
+    if (!isSendRoute(url.pathname))
+      return refuse(502, "unavailable", "wuzapi stopped answering. Try again.");
+    return refuse(
       504,
+      "may_have_arrived",
       "wuzapi stopped answering. The message may have been sent: check the chat before you send it again."
     );
   }
@@ -638,29 +624,43 @@ export class Guard {
   }
 
   private async meet(token: string): Promise<Sender | null> {
+    const before = this.store.numberWith(token);
     let live: Live | null;
     try {
       live = await this.status(token);
     } catch (error) {
       // A slow wuzapi must not be a way around the rules.
       const saved = this.store.numberWith(token);
-      if (saved) return { id: saved.id, online: false, linked: saved.phone !== null };
+      if (saved) return { id: saved.id, online: false, linked: this.isLinked(saved) };
       throw error;
     }
     if (!live) return null;
     const { id, name, phone, online } = live;
+    const showsCode = live.connected && !online && (await this.sessionOf(token)) === "linking";
     // One that is already linked was paired before the guard arrived, so it has been in use for a while.
     const number = this.numberFor(id, phone ? "established" : "new");
     number.token = token;
     number.name = name;
+    number.used = true;
     // wuzapi can drop the phone from a number that is offline. The rules still know it.
-    if (phone) this.usePhone(number, phone);
-    if (online && number.state === null) Object.assign(number, { state: "up", stateAt: this.now() });
+    if (phone) this.usePhone(number, phone, false);
+    // Somebody opened a new link, so the old one is gone. Whoever did it doesn't need to be told.
+    if (showsCode && number.phone && this.canComeBack(number.state) && !this.outages.get(id)?.mine)
+      Object.assign(number, { state: "logged_out", reason: "session_ended" });
     const first = phone !== null && !number.met;
     number.met ||= first;
     this.store.saveNumber(number);
+    // When its state changed while wuzapi answered, this answer is old.
+    const isNews = !before || before.stateAt === number.stateAt;
+    if (online && isNews && number.state !== "up" && number.state !== "restricted")
+      this.up(number, live);
     if (first) await this.importChats(id, token);
-    return { id, online, linked: number.phone !== null };
+    return { id, online, linked: this.isLinked(number) };
+  }
+
+  /** wuzapi keeps the old phone after a logout, so the phone alone doesn't say it. */
+  private isLinked({ phone, state }: NumberRow): boolean {
+    return phone !== null && state !== "logged_out";
   }
 
   /** It has a connection, and WhatsApp did not restrict it. */
@@ -668,12 +668,45 @@ export class Guard {
     return online && this.store.number(id)?.state !== "restricted";
   }
 
+  private isLocked({ lockedUntil }: NumberRow): boolean {
+    return lockedUntil !== null && lockedUntil > this.now();
+  }
+
+  /** When the lock ends. Null when there is none, when WhatsApp didn't say, or when all of the number is out. */
+  private lockEnd(number: NumberRow): number | null {
+    const shows = this.isLocked(number) && this.canComeBack(number.state);
+    return shows && number.lockedUntil !== NO_END ? number.lockedUntil : null;
+  }
+
+  /** It works, and WhatsApp lets it write to people who didn't write to it. */
+  private writesFirst(sender: Sender): boolean {
+    const number = this.store.number(sender.id);
+    return this.works(sender) && !(number && this.isLocked(number));
+  }
+
   /**
-   * Which number sends for an app: its own while it works, then its backup. One hop
-   * only, so nobody follows a chain to a number the owner never chose. With both out,
-   * a number that had a phone keeps its own queue. `fresh` asks wuzapi about both.
+   * Can a message to `to` leave from this number? During a lock only an answer can. `to` is
+   * what the app wrote, or empty for a group and for anything that isn't a message.
    */
-  private async route(token: string, fresh = false): Promise<Route | null> {
+  private async reaches(sender: Sender, token: string, to: string): Promise<boolean> {
+    if (!this.works(sender) || this.writesFirst(sender) || !to) return this.works(sender);
+    const key = personKey(to);
+    if (!key) return false;
+    if (!key.endsWith("@lid") && !this.met(sender.id, key))
+      await this.learnLid(sender.id, token, to, key);
+    const known = this.store.person(sender.id, this.store.resolve(sender.id, key));
+    return this.replied(known?.lastInAt ?? null, this.now());
+  }
+
+  /**
+   * Which number sends for an app: its own while it can, then its backup. One hop only, so
+   * nobody follows a chain to a number the owner never chose. With both out, a number that
+   * has a phone keeps its own queue. `fresh` asks wuzapi about both.
+   */
+  private async route(
+    token: string,
+    { to = "", fresh = false }: { to?: string; fresh?: boolean } = {}
+  ): Promise<Route | null> {
     const ask = (of: string): Promise<Sender | null> => (fresh ? this.meet(of) : this.senderOf(of));
     const own = await ask(token);
     if (!own) return null;
@@ -681,13 +714,16 @@ export class Guard {
     const id = this.store.number(own.id)?.settings.backup;
     const spare = id ? this.store.number(id) : null;
     if (!spare?.token) return alone;
-    if (this.works(own) && !fresh) return alone;
+    const manages = await this.reaches(own, token, to);
+    if (manages && !fresh) return alone;
     const backup = await ask(spare.token);
     if (backup?.id !== spare.id) {
       this.log(`The backup of ${own.id} has a new token. Open the panel at /guard once to read it.`);
       return alone;
     }
-    const lends = !this.works(own) && (this.works(backup) || (!own.linked && backup.linked));
+    const lends =
+      !manages &&
+      ((await this.reaches(backup, spare.token, to)) || (!own.linked && backup.linked));
     return lends ? { own, backup, sender: backup, token: spare.token } : { ...alone, backup };
   }
 
@@ -710,11 +746,15 @@ export class Guard {
    * Brazilian number registered without its ninth digit answers "no LID found".
    * When WhatsApp can't say, the message goes to the address the app wrote.
    */
-  private async addressed(message: MessageRow, token: string, raw: string): Promise<string> {
-    const forms = phoneForms(message.recipient);
+  private async addressed(
+    { numberId, person, recipient }: Addressee,
+    token: string,
+    raw: string
+  ): Promise<string> {
+    const forms = phoneForms(recipient);
     const body = forms.length > 1 ? parseObject(raw) : null;
     if (!body) return raw;
-    let address = this.store.address(message.numberId, message.person);
+    let address = this.store.address(numberId, person);
     if (!address) {
       try {
         const response = await this.call("/user/check", { token }, { Phone: forms });
@@ -723,10 +763,10 @@ export class Guard {
           .find((user) => user.IsInWhatsapp === true && personKey(text(user.JID)) !== null);
         if (!response.ok || !found) return raw;
         address = text(found.JID);
-        this.store.saveAddress(message.numberId, message.person, address);
+        this.store.saveAddress(numberId, person, address);
         const lid = personKey(address);
-        if (lid?.endsWith("@lid") && !message.person.endsWith("@lid"))
-          this.store.alias(message.numberId, lid, message.person);
+        if (lid?.endsWith("@lid") && !person.endsWith("@lid"))
+          this.store.alias(numberId, lid, person);
       } catch {
         return raw;
       }
@@ -738,17 +778,21 @@ export class Guard {
     return this.store.number(id) ?? this.store.createNumber(id, age, this.now());
   }
 
-  /** A different phone on the same wuzapi user starts from zero. */
-  private usePhone(number: NumberRow, phone: string): void {
-    // A user can send through its backup for months before it links a phone of its own.
-    if (number.phone === null) number.firstSeenAt = this.now();
-    else if (personKey(number.phone) !== personKey(phone)) {
+  /** A different phone on the same wuzapi user starts from zero. `scanned` when it was linked just now. */
+  private usePhone(number: NumberRow, phone: string, scanned: boolean): void {
+    const known = number.phone;
+    const same = known !== null && personKey(known) === personKey(phone);
+    if (known !== null && !same) {
       for (const message of this.store.forget(number.id, this.now()))
         this.tellAsker(message, "failed", PHONE_CHANGED);
       number.settings = { ...number.settings, age: "new", perDay: null };
-      number.firstSeenAt = this.now();
-      number.restrictedAt = null;
-      number.turnPerson = null;
+      Object.assign(number, { restrictedAt: null, turnPerson: null, lockedUntil: null });
+    }
+    // A user can send through its backup for months before it links a phone of its own.
+    if (!same) number.firstSeenAt = this.now();
+    if ((scanned || !same) && number.nextAge) {
+      number.settings = { ...number.settings, age: number.nextAge };
+      number.nextAge = null;
     }
     number.phone = phone;
   }
@@ -774,7 +818,7 @@ export class Guard {
     } catch {
       return cantReach();
     }
-    if (!id) return answer(401, "unauthorized");
+    if (!id) return unauthorized();
     const response = await this.forward(request, url, request.body);
     if (!response.ok) return response;
     const everyone = object(parseObject(await response.text())?.data);
@@ -798,6 +842,7 @@ export class Guard {
     this.outages.delete(id);
     for (const message of this.store.remove(id, this.now()))
       this.tellAsker(message, "failed", SENDER_REMOVED);
+    this.tellAddons(`Forgetting ${id}`, (addon) => addon.forget?.(id));
   }
 
   /** The chats wuzapi has saved are people this number already talks to. */
@@ -820,9 +865,10 @@ export class Guard {
     const parsed = await parseSendPayload(request, recipientField);
     const token = tokenOf(request, url);
     const hasPayload = parsed.kind === "multipart" ? parsed.parsed : parsed.body !== null;
+    const to = personKey(parsed.recipient) ? parsed.recipient : "";
     let route: Route | null = null;
     try {
-      if (hasPayload && token) route = await this.route(token);
+      if (hasPayload && token) route = await this.route(token, { to });
     } catch {
       return cantReach();
     }
@@ -834,7 +880,7 @@ export class Guard {
 
     // It went down since the last look, and nothing left. The backup can still take this one.
     this.tokens.delete(route.token);
-    const again = await this.route(token).catch(() => null);
+    const again = await this.route(token, { to }).catch(() => null);
     if (!again || again.sender.id === route.sender.id) return response;
     return (await this.sendBy(again, request, url, parsed, messageId)).response;
   }
@@ -852,13 +898,13 @@ export class Guard {
       response: signed(response, sender.id, askedBy),
       offline,
     });
-    const straight = async (): Promise<Attempt> => {
-      const { response, outcome } = await this.attempt(request, url, wireBody(parsed), token);
+    const straight = async (body = wireBody(parsed)): Promise<Attempt> => {
+      const { response, outcome } = await this.attempt(request, url, body, token);
       return done(response, outcome.offline);
     };
     const key = personKey(parsed.recipient);
     // Groups are not covered, and neither is a number that never had a phone.
-    if (!key || !sender.linked) return straight();
+    if (!key || !this.store.number(sender.id)?.phone) return straight();
     if (sender.online && !key.endsWith("@lid") && !this.met(sender.id, key))
       await this.learnLid(sender.id, token, parsed.recipient, key);
     const number = this.store.number(sender.id);
@@ -874,23 +920,44 @@ export class Guard {
       return { response: signed(this.repeat(earlier), earlier.numberId, askedBy), offline: false };
     const taken = this.store.message(number.id, messageId);
     if (taken && taken.askedBy !== askedBy)
-      return done(answer(409, "Another app used this Id on the number that sends. Use a new Id."));
+      return done(
+        refuse(409, "id_taken", "Another app used this Id on the number that sends. Use a new Id.")
+      );
 
     const inLine = pending.some((message) => message.person === person);
     const known = this.store.person(number.id, person);
     const atOnce = request.headers.get("x-guard")?.toLowerCase() === "now";
-    if (!inLine && this.replied(known?.lastInAt ?? null, now)) return straight();
+    const answers = this.replied(known?.lastInAt ?? null, now);
+    if (!inLine && answers) {
+      // A multipart body goes as it came, so its phone does too.
+      if (parsed.kind === "multipart" || !sender.online) return straight();
+      const { recipient, raw } = parsed;
+      return straight(await this.addressed({ numberId: number.id, person, recipient }, token, raw));
+    }
+    const locked = !answers && this.isLocked(number);
+    if (locked && (atOnce || parsed.kind === "multipart")) {
+      const end = this.lockEnd(number);
+      return done(
+        refuse(
+          503,
+          "unavailable",
+          "WhatsApp stopped this number from writing first to people. Replies to people who wrote in the last 24 hours still go out.",
+          end && end - now
+        )
+      );
+    }
 
     const day = localDay(now);
     if (!known) {
       const limit = this.limitOf(number, now);
       if (this.store.openedOn(number.id, day) >= limit)
         return done(
-          answer(
+          refuse(
             429,
+            "daily_limit",
             `${askedBy === number.id ? "This number" : "The backup number"} already wrote to ${limit} new people today, which is its daily limit. ` +
               "People who wrote to it can still be answered. Try again after midnight, or change the limit at /guard.",
-            { "retry-after": String(Math.ceil(msToMidnight(now) / 1000)) }
+            msToMidnight(now)
           )
         );
     }
@@ -898,13 +965,15 @@ export class Guard {
     // A free turn belongs to whoever waited longest, not to who asked last.
     const nobodyWaits = !pending.some((message) => message.status === "queued");
     const goesNow =
-      atOnce ||
-      !number.settings.paced ||
-      (!inLine && (this.inTurn(number, person, now) || (nobodyWaits && number.freeAt <= now)));
+      !locked &&
+      (atOnce ||
+        !number.settings.paced ||
+        (!inLine && (this.inTurn(number, person, now) || (nobodyWaits && number.freeAt <= now))));
     if (parsed.kind === "multipart" && !goesNow)
       return done(
-        answer(
+        refuse(
           400,
+          "bad_request",
           "Multipart uploads cannot be queued. Use /chat/send/audio to queue a voice note, or send /chat/send/voice only when replying within 24 hours."
         )
       );
@@ -991,9 +1060,9 @@ export class Guard {
     return number.turnPerson === person && now - number.turnAt < TURN_MS;
   }
 
-  /** The next person's turn has come, or this is still the last person's. */
+  /** The next person's turn has come, or this is still the last person's. Nobody's, during a lock. */
   private hasTurn(number: NumberRow, person: string, now: number): boolean {
-    return number.freeAt <= now || this.inTurn(number, person, now);
+    return !this.isLocked(number) && (number.freeAt <= now || this.inTurn(number, person, now));
   }
 
   /** Starts the gap to the next person. The returned function undoes it, for a message that never left. */
@@ -1018,11 +1087,16 @@ export class Guard {
         Timestamp: Math.floor((message.settledAt ?? message.createdAt) / 1000),
         Id: message.messageId,
       });
-    return answer(
+    if (message.status === "sending")
+      return refuse(
+        409,
+        "being_sent",
+        "This message is being sent right now. Ask again in a few seconds."
+      );
+    return refuse(
       409,
-      message.status === "sending"
-        ? "This message is being sent right now. Ask again in a few seconds."
-        : "This message may have arrived. Check the chat, and use a new Id to send it again."
+      "may_have_arrived",
+      "This message may have arrived. Check the chat, and use a new Id to send it again."
     );
   }
 
@@ -1055,12 +1129,15 @@ export class Guard {
     const times = new Map<number, number>();
     let slots = this.limitOf(number, now) - this.store.openedOn(number.id, localDay(now));
     let next = Math.max(now, number.freeAt);
+    // Nobody knows when a lock without an end goes away, so tomorrow is a guess.
+    if (this.isLocked(number) && number.lockedUntil !== null)
+      next = Math.max(next, number.lockedUntil === NO_END ? now + REMIND_MS : number.lockedUntil);
     for (const message of pending) {
       let at = turns.get(message.person);
       if (at === undefined) {
         const free =
           message.status === "sending" ||
-          this.inTurn(number, message.person, now) ||
+          (this.inTurn(number, message.person, now) && !this.isLocked(number)) ||
           this.replied(message.lastInAt, now);
         if (!free && this.needsSlot(message, now) && slots-- <= 0)
           next = Math.max(next, now + msToMidnight(now));
@@ -1149,12 +1226,8 @@ export class Guard {
     error: string | null
   ): void {
     const { askedBy, numberId, messageId, recipient } = message;
-    const at = this.now();
-    try {
-      this.onOutcome({ askedBy, numberId, messageId, recipient, status, error, at });
-    } catch (reason) {
-      this.log(`Message ${messageId}: its app could not be told: ${String(reason)}`);
-    }
+    const outcome = { askedBy, numberId, messageId, recipient, status, error, at: this.now() };
+    this.tellAddons(`Message ${messageId}`, (addon) => addon.onOutcome?.(outcome));
   }
 
   private rest(id: string): false {
@@ -1185,12 +1258,15 @@ export class Guard {
 
   // Keeping numbers up
 
-  private connectionChanged({ id, token, state }: NumberRow, event: GuardEvent): void {
-    if (!event.connection) return;
-    if (token) this.tokens.delete(token);
+  private connectionChanged({ id, token, state, used }: NumberRow, event: GuardEvent): void {
+    if (event.reachout) this.reachoutChanged(id, event.reachout);
     const { connection, reason = null } = event;
+    if (!connection) return;
+    if (token) this.tokens.delete(token);
+    if (connection === "restricted") return this.restrict(id, reason);
+    // With a global webhook, events come for users that have nothing to do with the guard.
+    if (!used) return;
     if (connection === "up") void this.look(id);
-    else if (connection === "restricted") this.restrict(id, reason);
     // The old link also ends when a restricted or stopped number is linked again. That is not news.
     else if (this.canComeBack(state)) {
       if (connection === "logged_out") this.down(id, "logged_out", reason);
@@ -1235,7 +1311,9 @@ export class Guard {
     this.sweeping = true;
     this.sweptAt = now;
     try {
-      for (const { id } of this.store.numbers()) {
+      for (const { id, used, lockedUntil } of this.store.numbers()) {
+        if (!used) continue;
+        if (lockedUntil !== null && lockedUntil <= now) this.unlock(id);
         if (!this.outages.has(id)) await this.look(id);
         this.remind(id);
       }
@@ -1281,6 +1359,7 @@ export class Guard {
     const now = this.now();
     const outage = this.outageOf(id);
     // The guard opened a session with the link the number had, and WhatsApp asks for a new one.
+    // When somebody else opened it, they are linking a phone.
     if (session === "linking" && outage.mine) {
       this.down(id, "logged_out", "session_ended");
       await this.call("/session/disconnect", { token }, {}).catch(() => {});
@@ -1342,11 +1421,15 @@ export class Guard {
   private up(number: NumberRow, live: Live): void {
     const { id, state, toldAt, stateAt, reason } = number;
     const wasOut = this.outages.delete(id) || state !== "up";
-    if (live.phone) this.usePhone(number, live.phone);
+    if (live.phone) this.usePhone(number, live.phone, state === "logged_out");
     Object.assign(number, { name: live.name || number.name, state: "up", reason: null, toldAt: null });
     if (state !== "up") number.stateAt = this.now();
     this.store.saveNumber(number);
-    if (toldAt !== null) this.tellOwner(number, "up", stateAt, reason);
+    // It is back, but not all the way.
+    const locked = this.isLocked(number);
+    if (toldAt !== null && locked)
+      this.tellOwner(number, "restricted", number.restrictedAt ?? stateAt, "reachout_timelock");
+    else if (toldAt !== null) this.tellOwner(number, "up", stateAt, reason);
     if (!wasOut) return;
     this.offlineUntil.delete(id);
     void this.drain(id);
@@ -1377,9 +1460,45 @@ export class Guard {
     number.restrictedAt = this.now();
     number.settings = { ...number.settings, perDay: null };
     this.store.saveNumber(number);
+    // Its daily limit starts over even so, for the day somebody uses it here.
+    if (!number.used) return;
     this.down(id, "restricted", reason);
     this.unhalted.add(id);
     void this.halt(id);
+  }
+
+  /**
+   * WhatsApp stopped the number from writing first to people, or lets it again. The session
+   * stays, so it keeps receiving and answering.
+   */
+  private reachoutChanged(
+    id: string,
+    { locked, until }: NonNullable<GuardEvent["reachout"]>
+  ): void {
+    const now = this.now();
+    const number = this.store.number(id);
+    if (!number) return;
+    // An old event can come late, after the lock it talks about.
+    if (!locked || (until !== null && until <= now)) return this.unlock(id);
+    const isNews = !this.isLocked(number);
+    number.lockedUntil = until ?? NO_END;
+    if (isNews) {
+      number.restrictedAt = now;
+      number.settings = { ...number.settings, perDay: null };
+    }
+    this.store.saveNumber(number);
+    if (isNews && this.canComeBack(number.state))
+      this.tellOwner(number, "restricted", now, "reachout_timelock");
+  }
+
+  private unlock(id: string): void {
+    const number = this.store.number(id);
+    if (!number || number.lockedUntil === null) return;
+    this.store.saveNumber({ ...number, lockedUntil: null });
+    // One that is out has its own news to tell when it is back.
+    if (number.toldAt === null && this.canComeBack(number.state))
+      this.tellOwner(number, "up", number.restrictedAt ?? this.now(), "reachout_timelock");
+    void this.drain(id);
   }
 
   /** Disconnect, never logout: the link stays good for when the restriction is over. */
@@ -1388,8 +1507,9 @@ export class Guard {
     if (!token) return;
     try {
       const response = await this.call("/session/disconnect", { token }, {});
-      const nothingOpen = OFFLINE.test(await response.text());
-      if (response.ok || response.status === 401 || nothingOpen) this.unhalted.delete(id);
+      // Offline here means that there was nothing left to disconnect.
+      const { offline } = readOutcome(response.status, await response.text());
+      if (response.ok || response.status === 401 || offline) this.unhalted.delete(id);
     } catch {
       // The next sweep tries again.
     }
@@ -1403,25 +1523,31 @@ export class Guard {
     const logout = path === "/session/logout" && code < 300;
     if (!token || !(connect || disconnect || logout)) return;
     this.tokens.delete(token);
+    const wasStopped = this.store.numberWith(token)?.state === "stopped";
     const id = (await this.senderOf(token).catch(() => null))?.id;
     const number = id && this.store.number(id);
     if (!number) return;
-    const { state, toldAt } = number;
     if (connect) {
       const outage = this.outages.get(number.id);
       if (outage) outage.mine = false;
       this.unhalted.delete(number.id);
       // A logout needs a phone, not a connection, so it stays until one is linked.
-      if (state === "logged_out" || state === "up") return;
-    } else {
-      if (disconnect && !this.canComeBack(state)) return;
+      if (number.state !== "logged_out" && number.state !== "up") this.saveByHand(number, "down");
+      // The way out of a lock without an end, for when its last event got lost.
+      if (wasStopped && number.lockedUntil === NO_END) this.unlock(number.id);
+    } else if (logout) {
       this.outages.delete(number.id);
+      this.saveByHand({ ...number, reason: "unlinked", toldAt: null }, "logged_out");
+    } else if (this.canComeBack(number.state)) {
+      this.outages.delete(number.id);
+      this.saveByHand(number, "stopped");
     }
-    number.state = connect ? "down" : logout ? "logged_out" : "stopped";
-    // Whoever heard that it was out still hears when it is back, unless it left on purpose.
-    if (toldAt === null) number.stateAt = this.now();
-    if (logout) Object.assign(number, { reason: "unlinked", toldAt: null });
-    this.store.saveNumber(number);
+  }
+
+  private saveByHand(number: NumberRow, state: NumberRow["state"]): void {
+    // Whoever heard that it was out still hears when it is back, since the first moment.
+    const stateAt = number.toldAt === null ? this.now() : number.stateAt;
+    this.store.saveNumber({ ...number, state, stateAt });
   }
 
   /** Nobody acts on the first word every time. */
@@ -1436,19 +1562,24 @@ export class Guard {
   }
 
   private tellOwner(
-    { id, name, phone }: NumberRow,
+    { id, name, phone, used }: NumberRow,
     type: NumberNotice["type"],
     since: number,
     reason: DownReason | null
   ): void {
+    if (!used) return;
     const said = {
       up: "works again",
       down: "lost its connection to WhatsApp",
-      restricted: "was restricted by WhatsApp. Check the phone before you connect it again",
+      restricted:
+        reason === "reachout_timelock"
+          ? "was restricted by WhatsApp. It can answer people, but not write first to them"
+          : "was restricted by WhatsApp. Check the phone before you connect it again",
       logged_out: "is not linked to a phone anymore. Link it again",
     }[type];
     this.log(`${phone ?? (name || id)} ${said}`);
     const notice = { type, number: { id, name, phone }, since, ...(reason && { reason }) };
+    this.tellAddons(`Notice about ${id}`, (addon) => addon.onNumber?.(notice));
     void (async (): Promise<void> => this.onNumber?.(notice))().catch((error: unknown) =>
       this.log(`onNumber failed: ${String(error)}`)
     );
@@ -1459,9 +1590,14 @@ export class Guard {
   private async own(request: Request, url: URL): Promise<Response> {
     const path = url.pathname.slice("/guard".length) || "/";
     if (path === "/events" && request.method === "POST") return this.onEvent(request, url);
-    if (path === "/number" || path === "/messages" || path.startsWith("/messages/"))
-      return this.app(request, url, path);
+    if (path === "/number") return this.appNumber(request, url);
+    if (path === "/messages" || path.startsWith("/messages/"))
+      return this.appMessages(request, url, path);
     if (path.startsWith("/api/")) return this.api(request, path.slice("/api".length));
+    for (const addon of this.addons) {
+      const response = await addon.handle?.(request, path);
+      if (response) return response;
+    }
     if (!["GET", "HEAD"].includes(request.method)) return answer(405, "Method not allowed");
     if (url.pathname === "/guard")
       return new Response(null, { status: 301, headers: { location: "/guard/" } });
@@ -1472,9 +1608,20 @@ export class Guard {
     if (!sameSecret(url.searchParams.get("key") ?? "", this.eventsKey))
       return answer(401, "Wrong key. Copy the address again from the panel at /guard.");
     const raw = await request.text();
-    const event = parseEvent(request.headers.get("content-type") ?? "", raw, this.now());
-    if (event) this.learn(event);
-    return this.eventsTo ? this.passOn(this.eventsTo, request, raw) : answer(200, { Details: "Read" });
+    const contentType = request.headers.get("content-type") ?? "";
+    const event = parseEvent(contentType, raw, this.now());
+    let saved = true;
+    if (event) {
+      saved = this.tellAddons(`Event ${event.type} of ${event.userId}`, (addon) =>
+        addon.onRawEvent?.(event.userId, contentType, raw)
+      );
+      this.learn(event);
+    }
+    const response = this.eventsTo
+      ? await this.passOn(this.eventsTo, request, raw)
+      : answer(200, { Details: "Read" });
+    // wuzapi sends it again after an error.
+    return saved ? response : answer(500, "The guard could not save this event.");
   }
 
   /** The same event, byte for byte, so its signature still matches. The answer goes back, so wuzapi can retry. */
@@ -1501,9 +1648,9 @@ export class Guard {
     number.lastEventAt = now;
     if (event.userName) number.name = event.userName;
     if (event.paired) {
-      this.usePhone(number, event.paired);
+      this.usePhone(number, event.paired, true);
       // Someone linked a phone, so an old restriction or logout is over. The look below decides.
-      if (number.state !== "up") number.state = "down";
+      if (number.used && number.state !== "up") number.state = "down";
       this.unhalted.delete(number.id);
     }
     this.store.saveNumber(number);
@@ -1519,47 +1666,77 @@ export class Guard {
     if (event.heard.length || event.type === "Connected") void this.drain(number.id);
   }
 
-  /** What an app can ask about its own number and its own messages. */
-  private async app(request: Request, url: URL, path: string): Promise<Response> {
+  /** What an app can ask about its own number. */
+  private async appNumber(request: Request, url: URL): Promise<Response> {
+    const token = tokenOf(request, url);
+    let route: Route | null;
+    try {
+      route = token ? await this.route(token, { to: SOMEONE_NEW, fresh: true }) : null;
+    } catch {
+      return cantReach();
+    }
+    if (!route) return unauthorized();
+    if (request.method === "GET") return this.numberStatus(route);
+    if (request.method === "PATCH") return this.sayAge(route, await request.text());
+    return refuse(405, "bad_method", "Method not allowed");
+  }
+
+  /** What an app can ask about its own messages, whichever number they leave from. */
+  private async appMessages(request: Request, url: URL, path: string): Promise<Response> {
     const token = tokenOf(request, url);
     let id: string | undefined;
     try {
-      if (path === "/number" && request.method === "GET") {
-        const route = token ? await this.route(token, true) : null;
-        return route ? this.numberStatus(route) : answer(401, "unauthorized");
-      }
       id = token ? (await this.senderOf(token))?.id : undefined;
     } catch {
       return cantReach();
     }
-    if (!id) return answer(401, "unauthorized");
+    if (!id) return unauthorized();
+    const { method } = request;
+    if (path === "/messages" && method === "GET")
+      return this.messagesOf(id, url.searchParams.get("status"));
     const messageId = plainPath(path).slice("/messages/".length);
-    switch (`${request.method} ${path.replace(/^(\/messages\/).+/, "$1")}`) {
-      case "GET /messages":
-        return this.messagesOf(id, url.searchParams.get("status"));
-      case "GET /messages/":
-        return this.messageStatus(id, messageId);
-      case "DELETE /messages/":
-        return this.cancel(this.store.asked(id, messageId), id);
-      default:
-        return answer(405, "Method not allowed");
-    }
+    if (messageId && method === "GET") return this.messageStatus(id, messageId);
+    if (messageId && method === "DELETE") return this.cancel(this.store.asked(id, messageId), id);
+    return refuse(405, "bad_method", "Method not allowed");
+  }
+
+  /**
+   * How long the phone that links next has used WhatsApp. It never touches the phone that is
+   * linked now, or an app could raise its own daily limit.
+   */
+  private sayAge(route: Route, raw: string): Response {
+    const { Age, ...rest } = parseObject(raw) ?? {};
+    if (!isAge(Age) || Object.keys(rest).length > 0)
+      return refuse(
+        400,
+        "bad_request",
+        'Send only Age: "new", "weeks" or "established". The other rules are in the panel at /guard.'
+      );
+    const number = this.numberFor(route.own.id, "new");
+    // With no phone linked, this is also what the panel shows.
+    const settings = this.isLinked(number) ? number.settings : { ...number.settings, age: Age };
+    this.store.saveNumber({ ...number, settings, nextAge: Age });
+    return this.numberStatus(route);
   }
 
   private numberStatus({ own, backup, sender }: Route): Response {
     const about = (one: Sender): { Phone: string | null; Status: string } => {
       const number = this.store.number(one.id);
-      if (number?.state === "restricted") return { Phone: number.phone, Status: "restricted" };
-      if (!one.linked) return { Phone: null, Status: "none" };
-      return { Phone: number?.phone ?? null, Status: one.online ? "connected" : "disconnected" };
+      const Phone = number?.phone ?? null;
+      if (number?.state === "restricted") return { Phone, Status: "restricted" };
+      if (!number || !one.linked) return { Phone: null, Status: "none" };
+      if (this.isLocked(number)) return { Phone, Status: "restricted" };
+      return { Phone, Status: one.online ? "connected" : "disconnected" };
     };
     const now = this.now();
     const sends = this.numberFor(sender.id, "new");
+    const until = this.lockEnd(this.numberFor(own.id, "new"));
     return answer(200, {
       Id: own.id,
       ...about(own),
+      RestrictedUntil: until && Math.floor(until / 1000),
       Backup: backup && about(backup),
-      CanSend: this.works(sender),
+      CanSend: this.writesFirst(sender),
       Limit: this.limitOf(sends, now),
       UsedToday: this.store.openedOn(sends.id, localDay(now)),
       Waiting: this.store.askedBy(own.id, "queued").length,
@@ -1568,13 +1745,18 @@ export class Guard {
 
   private messagesOf(askedBy: string, status: string | null): Response {
     if (status !== null && !isMessageStatus(status))
-      return answer(400, `"${status}" is not a status. Use one of ${MESSAGE_STATUSES.join(", ")}.`);
+      return refuse(
+        400,
+        "bad_request",
+        `"${status}" is not a status. Use one of ${MESSAGE_STATUSES.join(", ")}.`
+      );
     const found = this.store.askedBy(askedBy, status, MESSAGES_PER_ANSWER);
-    // A queue reads from the front, a history from the end.
-    if (status === "queued") found.reverse();
     const senders = new Set(found.map((message) => message.numberId));
     const times = new Map([...senders].flatMap((id) => [...this.timesOf(id)]));
-    return answer(200, found.map((message) => this.toApp(message, times)));
+    const messages = found.map((message) => this.toApp(message, times));
+    // A queue reads from the next to leave, a history from the last.
+    if (status === "queued") messages.reverse().sort((a, b) => a.Timestamp - b.Timestamp);
+    return answer(200, messages);
   }
 
   private messageStatus(askedBy: string, messageId: string): Response {
@@ -1585,7 +1767,7 @@ export class Guard {
   }
 
   /** A message as its app reads it. `From` is the wuzapi user that sends it. */
-  private toApp(message: MessageRow, times: Map<number, number>): Json {
+  private toApp(message: MessageRow, times: Map<number, number>): Json & { Timestamp: number } {
     const waits = message.status === "queued" || message.status === "sending";
     const at = waits ? this.leavesAt(message, times) : (message.settledAt ?? message.createdAt);
     return {
@@ -1595,6 +1777,7 @@ export class Guard {
       Phone: message.recipient,
       Type: kindOf(message),
       From: message.numberId,
+      ...(message.preview && { Preview: message.preview }),
       ...(message.error && { Error: message.error }),
     };
   }
@@ -1603,7 +1786,11 @@ export class Guard {
   private cancel(message: MessageRow | null, by: string | null): Response {
     if (!message) return noMessage();
     if (!this.store.claim(message.row))
-      return answer(409, "This message is not waiting anymore, so it can't be canceled.");
+      return refuse(
+        409,
+        "not_waiting",
+        "This message is not waiting anymore, so it can't be canceled."
+      );
     this.store.settle(message, "canceled", null, this.now());
     if (by === null) this.tellAsker(message, "failed", "Canceled in the panel");
     return answer(200, { Details: "Canceled", Id: message.messageId });
@@ -1657,6 +1844,8 @@ export class Guard {
         connected: user.connected === true,
         loggedIn: user.loggedIn === true,
         state: number.state,
+        repliesOnly: this.isLocked(number),
+        lockedUntil: this.lockEnd(number),
         events: eventList(user.events),
         settings: number.settings,
         recommended: recommendedPerDay(number, now),
@@ -1700,11 +1889,16 @@ export class Guard {
     const settings = { ...number.settings, ...parsed.settings };
     if (settings.minMinutes > settings.maxMinutes)
       return answer(400, "The shortest gap can't be longer than the longest one.");
-    const { backup } = parsed.settings;
+    const { age, backup } = parsed.settings;
     if (backup === id) return answer(400, "A number can't be its own backup.");
     if (backup && !users.includes(backup))
       return answer(400, "The backup is not a number of this wuzapi server.");
-    this.store.saveNumber({ ...number, settings });
+    let { nextAge } = number;
+    // With no phone linked, this is about the one that links next.
+    if (age) nextAge = this.isLinked(number) ? null : age;
+    this.store.saveNumber({ ...number, settings, nextAge });
+    // From here on others count on it, so the guard keeps it connected.
+    if (backup) this.store.saveNumber({ ...this.numberFor(backup, "established"), used: true });
     return answer(200, settings);
   }
 

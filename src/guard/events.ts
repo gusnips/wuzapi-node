@@ -42,6 +42,11 @@ export interface GuardEvent {
   /** What happened to the connection. `restricted` is WhatsApp locking the number, for now or for good. */
   connection?: "up" | "lost" | "logged_out" | "restricted";
   reason?: DownReason;
+  /**
+   * WhatsApp stopped the number from writing first to people, or lets it again. It stays
+   * connected, and may still answer. `until` is null when WhatsApp gives no end.
+   */
+  reachout?: { locked: boolean; until: number | null };
 }
 
 const isObject = (value: unknown): value is Json =>
@@ -176,10 +181,13 @@ export function parseEvent(contentType: string, raw: string, now: number): Guard
     case "TemporaryBan":
       restricted("temporary_ban");
       break;
-    // The same event also says when WhatsApp lifts it.
-    case "AccountReachoutTimelock":
-      if (event.IsActive !== false && event.is_active !== false) restricted("reachout_timelock");
+    // The same event says when it ends, and then whatsmeow leaves `is_active` out instead of
+    // writing false. The time is in seconds, as text.
+    case "AccountReachoutTimelock": {
+      const locked = event.is_active === true || event.IsActive === true;
+      read.reachout = { locked, until: Number(event.time_enforcement_ends) * 1000 || null };
       break;
+    }
   }
   return read;
 }

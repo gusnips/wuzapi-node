@@ -169,6 +169,9 @@ export function proxyWithSession(proxy: string, session: string): string {
   return `${protocol}//${user}-session-${session}:${password}@${host}`;
 }
 
+export const isAge = (value: unknown): value is NumberAge =>
+  typeof value === "string" && Object.hasOwn(DECLARED_DAYS, value);
+
 /** Checks settings that came from outside. Returns the clean ones, or what is wrong with them. */
 export function parseSettings(
   input: Record<string, unknown>
@@ -180,7 +183,7 @@ export function parseSettings(
   for (const [name, value] of Object.entries(input)) {
     switch (name) {
       case "age":
-        if (value !== "new" && value !== "weeks" && value !== "established")
+        if (!isAge(value))
           return { error: 'age must be "new", "weeks" or "established"' };
         settings.age = value;
         break;

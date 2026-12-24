@@ -8,7 +8,7 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, openSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { DEFAULT_SETTINGS, parseSettings } from "./policy.js";
+import { DEFAULT_SETTINGS, isAge, parseSettings } from "./policy.js";
 import type { NumberAge, NumberSettings } from "./policy.js";
 import { DOWN_REASONS, parseObject } from "./events.js";
 import type { DownReason } from "./events.js";
@@ -60,7 +60,18 @@ export interface NumberRow {
   toldAt: number | null;
   /** Its saved chats were read, so the people in them are not strangers. */
   met: boolean;
+  /**
+   * Something used it through the guard: its app, the panel, or another number's app through
+   * the backup. Until then it is none of the guard's business, even when events mention it.
+   */
+  used: boolean;
+  /** What the owner said about the phone that links next. Today's limit doesn't change with it. */
+  nextAge: NumberAge | null;
+  /** WhatsApp lets it answer, but not write first to people, until then. */
+  lockedUntil: number | null;
 }
+/** A lock that WhatsApp gave no end. It ends when WhatsApp says so. */
+export const NO_END = Number.MAX_SAFE_INTEGER;
 
 export interface MessageRow {
   row: number;
@@ -138,11 +149,15 @@ const ADDED_COLUMNS = [
   ["numbers", "reason", "TEXT"],
   ["numbers", "told_at", "INTEGER"],
   ["numbers", "met", "INTEGER"],
+  ["numbers", "used", "INTEGER"],
+  ["numbers", "next_age", "TEXT"],
+  ["numbers", "locked_until", "INTEGER"],
   ["messages", "asked_by", "TEXT"],
 ] as const;
 /** Until then a number with a token had its chats read, and every message left from the number that asked. */
 const FILL_COLUMNS = `
 UPDATE numbers SET met = token IS NOT NULL WHERE met IS NULL;
+UPDATE numbers SET used = token IS NOT NULL WHERE used IS NULL;
 UPDATE messages SET asked_by = number_id WHERE asked_by IS NULL;
 CREATE INDEX IF NOT EXISTS messages_asked ON messages (asked_by, message_id);
 `;
@@ -180,6 +195,9 @@ function toNumber(row: Row): NumberRow {
     reason: DOWN_REASONS.find((reason) => reason === row.reason) ?? null,
     toldAt: int(row.told_at),
     met: row.met === 1,
+    used: row.used === 1,
+    nextAge: isAge(row.next_age) ? row.next_age : null,
+    lockedUntil: int(row.locked_until),
   };
 }
 
@@ -281,6 +299,9 @@ export class GuardStore {
       reason: null,
       toldAt: null,
       met: false,
+      used: false,
+      nextAge: null,
+      lockedUntil: null,
     };
     this.saveNumber(row);
     return row;
@@ -293,7 +314,8 @@ export class GuardStore {
       .prepare(
         `INSERT OR REPLACE INTO numbers (id, name, token, phone, backup, settings, first_seen_at,
            restricted_at, turn_person, turn_at, free_at, last_event_at, state, state_at, reason,
-           told_at, met) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           told_at, met, used, next_age, locked_until)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         number.id,
@@ -312,7 +334,10 @@ export class GuardStore {
         number.stateAt,
         number.reason,
         number.toldAt,
-        number.met ? 1 : 0
+        number.met ? 1 : 0,
+        number.used ? 1 : 0,
+        number.nextAge,
+        number.lockedUntil
       );
   }
 

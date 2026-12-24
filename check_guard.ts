@@ -206,7 +206,11 @@ async function event(type: string, payload: unknown = {}, userID = "u1"): Promis
     userID,
     instanceName: "Shop",
   });
-  const response = await call(guard.eventsPath, { method: "POST", body: form });
+  const response = await call(guard.eventsPath, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: form,
+  });
   assert.equal(response.status, 200);
 }
 
@@ -237,6 +241,24 @@ interface Answer {
   data: Record<string, unknown>;
   error: string;
 }
+/** A guard that writes down what its owner hears. */
+function listening(extra: object = {}): NumberNotice[] {
+  const told: NumberNotice[] = [];
+  guard.close();
+  guard = createGuard({ ...options, ...extra, onNumber: (notice): void => void told.push(notice) });
+  return told;
+}
+/** WhatsApp stops a number from writing first. `ends` is in milliseconds. */
+const lock = (ends: number | null, userID = "u1"): Promise<void> =>
+  event(
+    "AccountReachoutTimelock",
+    {
+      is_active: true,
+      ...(ends !== null && { time_enforcement_ends: String(ends / 1000) }),
+      enforcement_type: "DEFAULT",
+    },
+    userID
+  );
 /** A request as an app or as the panel, with everything the guard answered. */
 async function ask(path: string, headers: HeadersInit, method = "GET", body?: object): Promise<Answer> {
   const response = await call(path, { method, headers, ...(body && { body: JSON.stringify(body) }) });
@@ -711,6 +733,18 @@ await check("a Brazilian number is written to under the form WhatsApp knows", as
   assert.equal(gateway.to().at(-1), "14155550100");
 });
 
+await check("a reply is written to under the form WhatsApp knows too", async () => {
+  gateway.registered = { "551187654321": "551187654321@s.whatsapp.net" };
+  await send("5511911111111");
+  await wrote("551187654321@s.whatsapp.net");
+  assert.equal((await send("5511987654321")).Details, "Sent");
+  assert.equal(gateway.to().at(-1), "551187654321@s.whatsapp.net");
+  const message = { Phone: "5511987654321", Body: "again" };
+  await guard.host.send("t1", "/chat/send/text", message, { atOnce: true });
+  assert.equal(gateway.to().at(-1), "551187654321@s.whatsapp.net");
+  assert.equal(gateway.count("/user/check"), 1, "the answer is kept");
+});
+
 await check("the LID WhatsApp answers with is the same person when they reply", async () => {
   gateway.registered = { "5511987654321": "999@lid" };
   await send("5511987654321");
@@ -979,7 +1013,7 @@ await check("a backup's own backup is never used, and nobody backs up themselves
 await check("a borrowed message belongs to the app that asked", async () => {
   await borrows();
   const outcomes: MessageOutcome[] = [];
-  guard.onOutcome = (outcome): void => void outcomes.push(outcome);
+  guard.use({ onOutcome: (outcome) => void outcomes.push(outcome) });
   await text("t2", "5511911111111", "ONE");
   await text("t2", "5511922222222", "TWO");
   await text("t2", "5511933333333", "THREE");
@@ -1018,10 +1052,12 @@ await check("a borrowed message belongs to the app that asked", async () => {
 await check("an app hears about a waiting message that can't go out anymore", async () => {
   await borrows();
   const outcomes: string[] = [];
-  guard.onOutcome = ({ askedBy, messageId, status }): void => {
-    outcomes.push(`${askedBy} ${messageId} ${status}`);
-    throw new Error("the listener broke");
-  };
+  guard.use({
+    onOutcome: ({ askedBy, messageId, status }) => {
+      outcomes.push(`${askedBy} ${messageId} ${status}`);
+      throw new Error("the listener broke");
+    },
+  });
   await text("t2", "5511911111111");
   await text("t2", "5511922222222", "PANEL");
   await text("t2", "5511933333333", "FAILS");
@@ -1061,6 +1097,102 @@ await check("a number check goes through the backup too", async () => {
   assert.equal(gateway.calls.at(-1)?.headers.token, "t3");
 });
 
+await check("a number whose phone was unlinked reads as none and sends through its backup", async () => {
+  user("u3", { jid: "5511955550000:1@s.whatsapp.net", online: true });
+  await patch("u1", { backup: "u3" });
+  await send("5511911111111");
+  await ask("/session/logout", { token: "t1" }, "POST", {});
+  // wuzapi keeps the phone it had.
+  Object.assign(gateway, { online: false, session: "gone" });
+  const { Status, Phone, CanSend } = (await ask("/guard/number", { token: "t1" })).data;
+  assert.deepEqual([Status, Phone, CanSend], ["none", null, true]);
+  assert.equal((await text("t1", "5511922222222")).from, "u3");
+  // The backup's turn is taken now, so this one waits there and not on a number without a phone.
+  assert.equal((await text("t1", "5511933333333")).from, "u3");
+  await run(20 * MINUTE, 10_000);
+  assert.deepEqual(gateway.from(), ["t1", "t3", "t3"]);
+  assert.equal(gateway.count("/session/connect"), 0);
+
+  // The same phone again, which finds its people where it left them.
+  gateway.online = true;
+  assert.equal((await ask("/guard/number", { token: "t1" })).data.Status, "connected");
+  assert.equal((await text("t1", "5511911111111")).from, null);
+});
+
+await check("an app says how old the next phone is, and nothing about today's limit", async () => {
+  const says = (body: object): Promise<Answer> => ask("/guard/number", { token: "t1" }, "PATCH", body);
+  const limit = async (): Promise<unknown> => (await ask("/guard/number", { token: "t1" })).data.Limit;
+  Object.assign(gateway, { online: false, jid: "", session: "gone" });
+  const { data } = await says({ Age: "new" });
+  assert.deepEqual([data.Status, data.Limit], ["none", 5]);
+  Object.assign(gateway, { online: true, jid: "5511900000000:7@s.whatsapp.net" });
+  await event("PairSuccess", { ID: gateway.jid });
+  assert.equal(await limit(), 5);
+  assert.equal((await says({ Age: "established" })).data.Limit, 5, "the phone that is linked keeps its own");
+
+  for (const body of [{}, { Age: "old" }, { Age: "new", perDay: 100 }, { perDay: 100 }, { age: "new" }]) {
+    const no = await says(body);
+    assert.equal(no.status, 400);
+    assert.deepEqual(no.data, { Code: "bad_request" });
+  }
+  assert.equal((await ask("/guard/number", { token: "nope" }, "PATCH", { Age: "new" })).status, 401);
+
+  // Another phone scans the code. What the app said was about this one.
+  gateway.jid = "5511900009999:1@s.whatsapp.net";
+  await event("PairSuccess", { ID: gateway.jid });
+  assert.equal(await limit(), 20);
+  // Nobody said anything about the third.
+  gateway.jid = "5511900008888:1@s.whatsapp.net";
+  await event("PairSuccess", { ID: gateway.jid });
+  assert.equal(await limit(), 5);
+});
+
+await check("the queue reads from the next to leave, with the words of each message", async () => {
+  for (const last of [1, 2, 3]) await text("t1", `551191111111${last}`, `ID${last}`);
+  assert.deepEqual(
+    (await list("t1", "?status=queued")).map(({ Id, Preview, Timestamp }) => [Id, Preview, Timestamp]),
+    [
+      ["ID2", "Hi", (START + 20 * MINUTE) / 1000],
+      ["ID3", "Hi", (START + 40 * MINUTE) / 1000],
+    ]
+  );
+  // The last one leaves first now, because the person wrote.
+  gateway.online = false;
+  await wrote("5511911111113@s.whatsapp.net");
+  assert.deepEqual((await list("t1", "?status=queued")).map(({ Id }) => Id), ["ID3", "ID2"]);
+  gateway.online = true;
+  await later(MINUTE);
+  const sent = (await list("t1")).find(({ Id }) => Id === "ID3");
+  assert.deepEqual([sent?.Status, sent?.Preview], ["sent", undefined], "the words go when it leaves");
+});
+
+await check("every refusal has a name to branch on", async () => {
+  await patch("u1", { perDay: 1 });
+  await text("t1", "5511911111111");
+  const full = await call("/chat/send/text", {
+    method: "POST",
+    headers: { token: "t1" },
+    body: JSON.stringify({ Phone: "5511922222222", Body: "Hi" }),
+  });
+  const wait = Number(full.headers.get("retry-after"));
+  assert.ok(wait > 0);
+  const { code, data, error, success } = (await full.json()) as Record<string, unknown>;
+  assert.deepEqual([code, success, data], [429, false, { Code: "daily_limit", RetryAfter: wait }]);
+  assert.match(String(error), /daily limit/);
+  const named = async (path: string, token: string, method?: string): Promise<unknown[]> => {
+    const answered = await ask(path, { token }, method);
+    return [answered.status, answered.data.Code];
+  };
+  assert.deepEqual(await named("/guard/messages", "nope"), [401, "unauthorized"]);
+  assert.deepEqual(await named("/guard/messages/none", "t1"), [404, "not_found"]);
+  assert.deepEqual(await named("/guard/messages?status=lost", "t1"), [400, "bad_request"]);
+  assert.deepEqual(await named("/guard/number", "t1", "DELETE"), [405, "bad_method"]);
+  // One the guard never met, so it has no saved answer.
+  user("u9");
+  gateway.mute = true;
+  assert.deepEqual(await named("/guard/messages", "t9"), [502, "unavailable"]);
+});
+
 await check("an app reads its own number, and knows when it can send", async () => {
   const { shared } = await borrows();
   await text("t2", "5511911111111");
@@ -1076,6 +1208,7 @@ await check("an app reads its own number, and knows when it can send", async () 
     Limit: 20,
     UsedToday: 3,
     Waiting: 1,
+    RestrictedUntil: null,
   });
   shared.online = false;
   assert.deepEqual(await read("t3"), {
@@ -1087,6 +1220,7 @@ await check("an app reads its own number, and knows when it can send", async () 
     Limit: 20,
     UsedToday: 3,
     Waiting: 1,
+    RestrictedUntil: null,
   });
   await event("TemporaryBan", {}, "u3");
   const { Backup, CanSend } = (await read("t2")) as { Backup: unknown; CanSend: boolean };
@@ -1162,9 +1296,7 @@ await check("a file from the first version opens, keeps its queue and learns the
 // Keeping numbers up
 
 await check("a dropped number comes back by itself, and a short drop is not news", async () => {
-  const told: NumberNotice[] = [];
-  guard.close();
-  guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+  const told = listening();
   await send("5511911111111");
   await run(MINUTE);
   // whatsmeow still holds the session and tries by itself, so the guard keeps out of it.
@@ -1260,9 +1392,7 @@ await check("the first look finds what happened while the guard was off", async 
 });
 
 await check("wuzapi being down is news too, and not a reason to reconnect", async () => {
-  const told: NumberNotice[] = [];
-  guard.close();
-  guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+  const told = listening();
   await send("5511911111111");
   await run(MINUTE);
   gateway.mute = true;
@@ -1278,13 +1408,10 @@ const RESTRICTIONS: [string, object, string][] = [
   ["TemporaryBan", { Code: 101 }, "temporary_ban"],
   ["LoggedOut", { Reason: 403 }, "locked"],
   ["LoggedOut", { Reason: 406 }, "banned"],
-  ["AccountReachoutTimelock", { is_active: true }, "reachout_timelock"],
 ];
 for (const [type, payload, reason] of RESTRICTIONS)
   await check(`a number restricted by ${type} ${reason} is stopped and never reconnected`, async () => {
-    const told: NumberNotice[] = [];
-    guard.close();
-    guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+    const told = listening();
     user("u3", { jid: "5511955550000:1@s.whatsapp.net", online: true });
     await patch("u1", { backup: "u3" });
     await send("5511911111111");
@@ -1308,14 +1435,6 @@ for (const [type, payload, reason] of RESTRICTIONS)
     assert.equal((await text("t1", "5511911111111")).from, null);
   });
 
-await check("a restriction WhatsApp lifts is not a restriction", async () => {
-  await send("5511911111111");
-  await event("AccountReachoutTimelock", { is_active: false });
-  await settle();
-  assert.equal(gateway.count("/session/disconnect"), 0);
-  assert.equal((await ask("/guard/number", { token: "t1" })).data.Status, "connected");
-});
-
 await check("wuzapi hears about a restriction until it answers", async () => {
   await send("5511911111111");
   gateway.mute = true;
@@ -1329,9 +1448,7 @@ await check("wuzapi hears about a restriction until it answers", async () => {
 });
 
 await check("a number that was logged out waits for a person", async () => {
-  const told: NumberNotice[] = [];
-  guard.close();
-  guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+  const told = listening();
   await send("5511911111111");
   Object.assign(gateway, { online: false, session: "gone" });
   await event("LoggedOut", { Reason: 401 });
@@ -1345,9 +1462,7 @@ await check("a number that was logged out waits for a person", async () => {
 });
 
 await check("a logout nobody announced is found, and the linking code it opened is closed", async () => {
-  const told: NumberNotice[] = [];
-  guard.close();
-  guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+  const told = listening();
   await send("5511911111111");
   await run(MINUTE);
   Object.assign(gateway, { online: false, session: "gone", opens: "linking" });
@@ -1369,9 +1484,7 @@ await check("somebody linking a phone is left alone", async () => {
 });
 
 await check("a number disconnected on purpose stays that way, and nobody is paged", async () => {
-  const told: NumberNotice[] = [];
-  guard.close();
-  guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+  const told = listening();
   await send("5511911111111");
   await run(MINUTE);
   await ask("/session/disconnect", { token: "t1" }, "POST", {});
@@ -1382,6 +1495,149 @@ await check("a number disconnected on purpose stays that way, and nobody is page
   await ask("/session/connect", { token: "t1" }, "POST", { Immediate: true });
   await run(3 * MINUTE);
   assert.equal((await ask("/guard/number", { token: "t1" })).data.Status, "connected");
+});
+
+await check("a number that may only answer stays connected, and strangers wait until the end", async () => {
+  const told = listening();
+  await send("5511911111111");
+  await wrote("551182222222@s.whatsapp.net");
+  const ends = now + 6 * HOUR;
+  await lock(ends);
+  // wuzapi delivers an event again when it got no answer.
+  await lock(ends);
+  await settle();
+  assert.deepEqual(notices(told), ["restricted u1 reachout_timelock"]);
+  const { data } = await ask("/guard/number", { token: "t1" });
+  assert.equal(data.Status, "restricted");
+  assert.equal(data.Phone, "5511900000000");
+  assert.equal(data.RestrictedUntil, ends / 1000);
+  assert.equal(data.CanSend, false);
+  assert.equal(data.Limit, 5, "back to the first step");
+  assert.equal(await guard.host.canSend("t1"), false);
+
+  assert.equal((await text("t1", "551182222222")).data.Details, "Sent");
+  assert.equal((await ask("/chat/send/text", { token: "t1" }, "POST", { Phone: "1@g.us", Body: "Hi" })).status, 200);
+  // Also the person of the last turn: only an answer leaves.
+  for (const person of ["5511911111111", "5511933333333"]) {
+    const waits = await text("t1", person);
+    assert.equal(waits.data.Details, "Queued");
+    assert.ok(Number(waits.data.Timestamp) * 1000 >= ends);
+  }
+  await run(5 * HOUR, MINUTE);
+  assert.equal(gateway.sends().length, 3);
+  // Someone who writes while a message waits for them gets it right away.
+  await wrote("5511933333333@s.whatsapp.net");
+  await settle();
+  assert.equal(gateway.to().at(-1), "5511933333333");
+  await run(HOUR + 2 * MINUTE, MINUTE);
+  assert.equal(gateway.to().at(-1), "5511911111111");
+  assert.deepEqual(notices(told).slice(1), ["up u1 reachout_timelock"]);
+  assert.equal((await ask("/guard/number", { token: "t1" })).data.Status, "connected");
+  assert.equal(gateway.count("/session/disconnect"), 0);
+  assert.equal(gateway.count("/session/connect"), 0);
+});
+
+await check("WhatsApp lifts a restriction by leaving the field out", async () => {
+  const told = listening();
+  await send("5511911111111");
+  // Lifted before anyone heard of it.
+  for (const payload of [{}, { is_active: false }, { is_active: "true" }])
+    await event("AccountReachoutTimelock", payload);
+  // Late news about a lock that is already over.
+  await lock(now - MINUTE);
+  assert.deepEqual(told, []);
+  assert.equal((await ask("/guard/number", { token: "t1" })).data.Status, "connected");
+
+  await lock(null);
+  assert.equal((await text("t1", "5511922222222")).data.Details, "Queued");
+  const { Status, RestrictedUntil } = (await ask("/guard/number", { token: "t1" })).data;
+  assert.deepEqual([Status, RestrictedUntil], ["restricted", null]);
+  await run(3 * DAY, 10 * MINUTE);
+  assert.equal(gateway.sends().length, 1, "without an end, it waits for the event");
+  await event("AccountReachoutTimelock", { enforcement_type: "DEFAULT" });
+  await settle();
+  assert.equal(gateway.sends().length, 2);
+  assert.deepEqual(notices(told), ["restricted u1 reachout_timelock", "up u1 reachout_timelock"]);
+  assert.equal(gateway.count("/session/disconnect"), 0);
+});
+
+await check("a lock without an end is over when a person disconnects and connects the number", async () => {
+  const told = listening();
+  await send("5511911111111");
+  await lock(null);
+  // Many apps do this each time they start.
+  await ask("/session/connect", { token: "t1" }, "POST", { Immediate: true });
+  assert.equal(await guard.host.canSend("t1"), false);
+  await ask("/session/disconnect", { token: "t1" }, "POST", {});
+  await ask("/session/connect", { token: "t1" }, "POST", { Immediate: true });
+  await run(2 * MINUTE);
+  assert.equal(await guard.host.canSend("t1"), true);
+  assert.deepEqual(notices(told), ["restricted u1 reachout_timelock", "up u1 reachout_timelock"]);
+});
+
+await check("during a lock strangers get the backup, and people who wrote get the number they know", async () => {
+  user("u3", { jid: "5511955550000:1@s.whatsapp.net", online: true });
+  await patch("u1", { backup: "u3" });
+  await send("5511911111111");
+  await wrote("551182222222@s.whatsapp.net");
+  await lock(now + 6 * HOUR);
+  assert.equal(await guard.host.canSend("t1"), true);
+  assert.equal((await ask("/guard/number", { token: "t1" })).data.CanSend, true);
+  assert.equal((await text("t1", "551182222222")).from, null);
+  assert.equal((await text("t1", "5511933333333", undefined, { "x-guard": "now" })).from, "u3");
+  assert.deepEqual(gateway.from(), ["t1", "t1", "t3"]);
+  // With both locked it waits on its own number, and an urgent one hears that it can't leave.
+  await lock(now + HOUR, "u3");
+  const waits = await text("t1", "5511944444444");
+  assert.deepEqual([waits.from, waits.data.Details], [null, "Queued"]);
+  const urgent = await text("t1", "5511966666666", undefined, { "x-guard": "now" });
+  assert.equal(urgent.status, 503);
+  assert.deepEqual(urgent.data, { Code: "unavailable", RetryAfter: (6 * HOUR) / 1000 });
+});
+
+await check("a drop during a lock comes back as restricted, not as fine", async () => {
+  const told = listening();
+  await send("5511911111111");
+  await run(MINUTE);
+  await lock(now + DAY);
+  Object.assign(gateway, { online: false, session: "gone", opens: "nowhere" });
+  await event("Disconnected");
+  await run(6 * MINUTE);
+  gateway.opens = "online";
+  await run(10 * MINUTE);
+  assert.equal(gateway.online, true, "it is still reconnected");
+  assert.deepEqual(notices(told), [
+    "restricted u1 reachout_timelock",
+    "down u1 connection_lost",
+    "restricted u1 reachout_timelock",
+  ]);
+});
+
+await check("a number the guard only heard of is left alone", async () => {
+  const told = listening();
+  const other = user("u2", { jid: "5511966660000:1@s.whatsapp.net", online: true });
+  assert.equal((await ask("/guard/api/state", admin)).status, 200);
+  await run(3 * MINUTE);
+  // A webhook for the whole server brings the events of every user.
+  await event("Connected", {}, "u2");
+  Object.assign(other, { online: false, session: "gone" });
+  await event("Disconnected", {}, "u2");
+  await run(HOUR, 30_000);
+  await event("LoggedOut", { Reason: 401 }, "u2");
+  await event("TemporaryBan", { Code: 101 }, "u2");
+  await lock(now + HOUR, "u2");
+  await run(2 * HOUR, 30_000);
+  assert.deepEqual(told, []);
+  for (const path of ["/session/connect", "/session/disconnect", "/session/status"])
+    assert.equal(gateway.count(path), 0, path);
+
+  // Chosen as a backup, others count on it.
+  other.online = true;
+  await patch("u1", { backup: "u2" });
+  await run(2 * MINUTE);
+  Object.assign(other, { online: false, session: "gone" });
+  await run(5 * MINUTE);
+  assert.equal(other.online, true);
 });
 
 await check("the pause between two tries grows, then settles", () => {
@@ -1448,6 +1704,55 @@ await check("each new number gets a session of its own on the proxy", async () =
 });
 
 // What the modules beside the guard get
+
+await check("modules get their routes, the events, the time and the goodbye", async () => {
+  const heard: string[] = [];
+  let broken = false;
+  const failing = {
+    onOutcome: (): void => {
+      throw new Error("outcome");
+    },
+    forget: (): void => {
+      throw new Error("forget");
+    },
+    tick: (): Promise<void> => Promise.reject(new Error("tick")),
+  };
+  guard.use(failing).use({
+    handle: async (request, path) =>
+      path === "/mine" ? new Response(`${request.method} ${path}`) : null,
+    onRawEvent: (userId, contentType, raw) => {
+      heard.push(`${userId} ${contentType.split(";")[0]} ${new URLSearchParams(raw).get("userID")}`);
+      if (broken) throw new Error("the disk is full");
+    },
+    onOutcome: ({ status }) => void heard.push(status),
+    onNumber: ({ type }) => void heard.push(type),
+    tick: async () => void heard.push("tick"),
+    forget: (id) => void heard.push(`forget ${id}`),
+  });
+  assert.equal(await (await call("/guard/mine", { method: "PUT" })).text(), "PUT /mine");
+  assert.equal((await call("/guard/nobodys", { method: "PUT" })).status, 405);
+  await later(1000);
+  assert.deepEqual(heard.splice(0), ["tick"]);
+
+  await send("5511911111111");
+  await send("5511922222222");
+  // An event that could not be saved comes again, and the guard still learned from it.
+  broken = true;
+  await assert.rejects(wrote("5511944444444@s.whatsapp.net"), /500/);
+  assert.equal((await text("t1", "5511944444444")).data.Details, "Sent");
+  broken = false;
+  await later(20 * MINUTE);
+  assert.ok(heard.includes("sent"));
+  heard.length = 0;
+
+  await event("TemporaryBan", { Code: 101 });
+  assert.deepEqual(heard.splice(0), ["u1 application/x-www-form-urlencoded u1", "restricted"]);
+
+  await ask("/admin/users/u1", admin, "DELETE");
+  assert.deepEqual(heard, ["forget u1"]);
+  for (const reason of ["tick", "outcome", "forget", "the disk is full"])
+    assert.ok(logs.some((line) => line.includes(reason)), reason);
+});
 
 await check("a module beside the guard sends and asks by the same rules", async () => {
   await borrows();
