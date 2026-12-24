@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.1] - 2026-12-24
+
+### Fixed
+
+- The guard now covers every `POST /chat/send/*` route except `/chat/send/edit`, closing the bypass on `/chat/send/raw`, `/chat/send/carousel`, and multipart `/chat/send/voice` (and any future send route WuzAPI adds). Multipart voice uploads still pass through for groups, 24-hour replies, and an open turn within the daily limit, and return 400 when they would have to wait in the queue (pointing callers to `/chat/send/audio`)
+
 ## [1.15.0] - 2026-12-22
 
 ### Added

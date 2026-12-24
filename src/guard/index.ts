@@ -50,23 +50,14 @@ export interface GuardOptions {
   sleep?: (ms: number) => Promise<unknown>;
 }
 
-/** Routes that write to somebody. Edits, reactions and deletes act on a chat that already exists. */
-const SEND_ROUTES = new Set(
-  [
-    "text",
-    "image",
-    "audio",
-    "document",
-    "video",
-    "sticker",
-    "location",
-    "contact",
-    "buttons",
-    "list",
-    "poll",
-    "template",
-  ].map((kind) => `/chat/send/${kind}`)
-);
+/** Routes under `/chat/send/` that change an existing message rather than send a new one. */
+const NON_SEND_ROUTES = new Set(["/chat/send/edit"]);
+
+/** Every other `/chat/send/*` route writes to somebody, including `/raw`, `/carousel` and `/voice`. */
+const isSendRoute = (pathname: string): boolean =>
+  pathname.startsWith("/chat/send/") && !NON_SEND_ROUTES.has(pathname);
+
+type ForwardBody = ReadableStream<Uint8Array<ArrayBuffer>> | Uint8Array<ArrayBuffer> | string | null;
 
 const SEND_TIMEOUT_MS = 120_000;
 const CALL_TIMEOUT_MS = 15_000;
@@ -123,6 +114,59 @@ function fieldName(body: Json, name: string): string {
 }
 
 const field = (body: Json, name: string): string => text(body[fieldName(body, name)]);
+
+type ParsedSend =
+  | { kind: "json"; raw: string; body: Json | null; recipient: string; requestedId: string }
+  | {
+      kind: "multipart";
+      bytes: Uint8Array<ArrayBuffer>;
+      parsed: boolean;
+      recipient: string;
+      requestedId: string;
+    };
+
+/** Case-insensitive text field from a multipart form (e.g. `Phone` or `phone`). */
+function formField(form: FormData, name: string): string {
+  const lower = name.toLowerCase();
+  for (const [key, value] of form.entries()) {
+    if (key.toLowerCase() === lower && typeof value === "string") return value;
+  }
+  return "";
+}
+
+async function parseSendPayload(request: Request, recipientField: string): Promise<ParsedSend> {
+  const isMultipart = (request.headers.get("content-type") ?? "")
+    .toLowerCase()
+    .includes("multipart/form-data");
+  if (isMultipart) {
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    try {
+      const form = await new Request(request.url, {
+        method: "POST",
+        headers: request.headers,
+        body: bytes,
+      }).formData();
+      return {
+        kind: "multipart",
+        bytes,
+        parsed: true,
+        recipient: formField(form, recipientField),
+        requestedId: formField(form, "Id"),
+      };
+    } catch {
+      return { kind: "multipart", bytes, parsed: false, recipient: "", requestedId: "" };
+    }
+  }
+  const raw = await request.text();
+  const body = parseObject(raw);
+  return {
+    kind: "json",
+    raw,
+    body,
+    recipient: body ? field(body, recipientField) : "",
+    requestedId: body ? field(body, "Id") : "",
+  };
+}
 
 const tokenOf = (request: Request, url: URL): string =>
   request.headers.get("token") || url.searchParams.get("token") || "";
@@ -254,7 +298,7 @@ export class Guard {
     try {
       if (url.pathname === "/guard" || url.pathname.startsWith("/guard/"))
         return await this.own(request, url);
-      if (request.method === "POST" && SEND_ROUTES.has(url.pathname))
+      if (request.method === "POST" && isSendRoute(url.pathname))
         return await this.send(request, url);
       const response = await this.forward(request, url, request.body);
       const [, removed] = /^\/admin\/users\/([^/]+)(\/full)?$/.exec(url.pathname) ?? [];
@@ -269,11 +313,7 @@ export class Guard {
 
   // Talking to wuzapi
 
-  private async forward(
-    request: Request,
-    url: URL,
-    body: ReadableStream<Uint8Array<ArrayBuffer>> | string | null
-  ): Promise<Response> {
+  private async forward(request: Request, url: URL, body: ForwardBody): Promise<Response> {
     try {
       return await this.relay(request, url, body);
     } catch (error) {
@@ -282,11 +322,7 @@ export class Guard {
   }
 
   /** The same request, made to wuzapi. Throws when wuzapi doesn't answer. */
-  private async relay(
-    request: Request,
-    url: URL,
-    body: ReadableStream<Uint8Array<ArrayBuffer>> | string | null
-  ): Promise<Response> {
+  private async relay(request: Request, url: URL, body: ForwardBody): Promise<Response> {
     const headers = new Headers(request.headers);
     for (const name of HOP_HEADERS) headers.delete(name);
     // `duplex` is required to stream a body, and the DOM types don't know it yet.
@@ -295,7 +331,7 @@ export class Guard {
       headers,
       body,
       // An app that hangs up doesn't stop a message halfway.
-      signal: SEND_ROUTES.has(url.pathname) ? AbortSignal.timeout(SEND_TIMEOUT_MS) : request.signal,
+      signal: isSendRoute(url.pathname) ? AbortSignal.timeout(SEND_TIMEOUT_MS) : request.signal,
       redirect: "manual",
       duplex: "half",
     };
@@ -310,7 +346,7 @@ export class Guard {
     if (request.signal.aborted) return answer(499, "The app closed the connection.");
     this.log(`wuzapi did not answer ${url.pathname}: ${String(error)}`);
     if (neverOpened(error)) return cantReach();
-    if (!SEND_ROUTES.has(url.pathname)) return answer(502, "wuzapi stopped answering. Try again.");
+    if (!isSendRoute(url.pathname)) return answer(502, "wuzapi stopped answering. Try again.");
     return answer(
       504,
       "wuzapi stopped answering. The message may have been sent: check the chat before you send it again."
@@ -461,16 +497,16 @@ export class Guard {
   // Sending
 
   private async send(request: Request, url: URL): Promise<Response> {
-    const raw = await request.text();
-    const straight = (): Promise<Response> => this.forward(request, url, raw);
-    const body = parseObject(raw);
-    const recipient = body
-      ? field(body, url.pathname === "/chat/send/poll" ? "group" : "Phone")
-      : "";
-    const key = personKey(recipient);
+    const recipientField = url.pathname === "/chat/send/poll" ? "group" : "Phone";
+    const parsed = await parseSendPayload(request, recipientField);
+    const wireBody: string | Uint8Array<ArrayBuffer> =
+      parsed.kind === "multipart" ? parsed.bytes : parsed.raw;
+    const straight = (): Promise<Response> => this.forward(request, url, wireBody);
+    const hasPayload = parsed.kind === "multipart" ? parsed.parsed : parsed.body !== null;
+    const key = personKey(parsed.recipient);
     const token = tokenOf(request, url);
     // Groups are not covered, and wuzapi explains a bad request better than we would.
-    if (!body || !key || !token) return straight();
+    if (!hasPayload || !key || !token) return straight();
     let sender: Sender | null;
     try {
       sender = await this.senderOf(token);
@@ -479,14 +515,14 @@ export class Guard {
     }
     if (!sender) return straight();
     if (sender.online && !key.endsWith("@lid") && !this.met(sender.id, key))
-      await this.learnLid(sender.id, token, recipient, key);
+      await this.learnLid(sender.id, token, parsed.recipient, key);
     const number = this.store.number(sender.id);
     if (!number) return straight();
 
     // From here to the send there is no `await`, so two requests can't take the same turn.
     const now = this.now();
     const person = this.store.resolve(number.id, key);
-    const messageId = field(body, "Id") || newMessageId();
+    const messageId = parsed.requestedId || newMessageId();
     const pending = this.store.pending(number.id);
 
     const earlier = this.store.message(number.id, messageId);
@@ -498,9 +534,9 @@ export class Guard {
     const atOnce = request.headers.get("x-guard")?.toLowerCase() === "now";
     if (!inLine && this.replied(known?.lastInAt ?? null, now)) return straight();
 
+    const day = localDay(now);
     if (!known) {
       const limit = this.limitOf(number, now);
-      const day = localDay(now);
       if (this.store.openedOn(number.id, day) >= limit)
         return answer(
           429,
@@ -508,7 +544,6 @@ export class Guard {
             "People who wrote to it can still be answered. Try again after midnight, or change the limit at /guard.",
           { "retry-after": String(Math.ceil(msToMidnight(now) / 1000)) }
         );
-      this.store.open(number.id, person, day);
     }
 
     // A free turn belongs to whoever waited longest, not to who asked last.
@@ -517,13 +552,24 @@ export class Guard {
       atOnce ||
       !number.settings.paced ||
       (!inLine && (this.inTurn(number, person, now) || (nobodyWaits && number.freeAt <= now)));
-    const words = wordsOf(body);
-    const full = field(body, "Id") ? raw : JSON.stringify({ ...body, Id: messageId });
+    if (parsed.kind === "multipart" && !goesNow)
+      return answer(
+        400,
+        "Multipart uploads cannot be queued. Use /chat/send/audio to queue a voice note, or send /chat/send/voice only when replying within 24 hours."
+      );
+
+    if (!known) this.store.open(number.id, person, day);
+
+    const words = parsed.kind === "json" && parsed.body ? wordsOf(parsed.body) : "";
+    let full = "";
+    if (parsed.kind === "json" && parsed.body) {
+      full = parsed.requestedId ? parsed.raw : JSON.stringify({ ...parsed.body, Id: messageId });
+    }
     const message = this.store.addMessage({
       numberId: number.id,
       messageId,
       person,
-      recipient,
+      recipient: parsed.recipient,
       path: url.pathname,
       preview: goesNow ? "" : words.slice(0, 120),
       body: goesNow ? null : full,
@@ -534,8 +580,13 @@ export class Guard {
 
     if (goesNow) {
       const giveTurnBack = this.takeTurn(number, person, now);
-      const ready = sender.online ? await this.addressed(message, token, full) : full;
-      const { response, outcome } = await this.attempt(request, url, ready);
+      let payload: string | Uint8Array<ArrayBuffer>;
+      if (parsed.kind === "multipart") {
+        payload = parsed.bytes;
+      } else {
+        payload = sender.online ? await this.addressed(message, token, full) : full;
+      }
+      const { response, outcome } = await this.attempt(request, url, payload);
       if (outcome.status === "failed" && !outcome.refused) giveTurnBack();
       this.store.settle(message, outcome.status, outcome.error, this.now(), outcome.refused);
       void this.drain(number.id);
@@ -550,7 +601,7 @@ export class Guard {
   private async attempt(
     request: Request,
     url: URL,
-    body: string
+    body: string | Uint8Array<ArrayBuffer>
   ): Promise<{ response: Response; outcome: Outcome }> {
     try {
       const response = await this.relay(request, url, body);

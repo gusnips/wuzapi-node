@@ -52,7 +52,9 @@ const gateway = {
 async function respond(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const raw = Buffer.concat(await req.toArray()).toString();
   const url = new URL(req.url ?? "/", "http://fake");
-  const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+  const isMultipart = (req.headers["content-type"] ?? "").includes("multipart/form-data");
+  const body =
+    !raw || isMultipart ? {} : (JSON.parse(raw) as Record<string, unknown>);
   gateway.calls.push({ method: req.method ?? "", path: url.pathname, headers: req.headers, body });
   const reply = (code: number, data: unknown): void => {
     res.writeHead(code, { "content-type": "application/json", "x-from": "wuzapi" });
@@ -709,6 +711,68 @@ await check("a restart keeps the queue, and never repeats what was on its way", 
   } finally {
     rmSync(folder, { recursive: true });
   }
+});
+
+await check("/chat/send/raw and /chat/send/carousel go through the queue and daily limit", async () => {
+  await event("PairSuccess", { ID: "5511900000000:7@s.whatsapp.net" });
+  const postJson = (path: string, body: object): Promise<Response> =>
+    call(path, {
+      method: "POST",
+      headers: { token: "t1", "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  const first = (await (await postJson("/chat/send/raw", { Phone: "5511911111111", Message: {} })).json()) as {
+    data: { Details: string };
+  };
+  assert.equal(first.data.Details, "Sent");
+
+  const second = (await (
+    await postJson("/chat/send/carousel", { Phone: "5511922222222", Body: "Catalog" })
+  ).json()) as { data: { Details: string } };
+  assert.equal(second.data.Details, "Queued");
+  assert.equal(gateway.sends().length, 1);
+
+  for (const last of [3, 4, 5])
+    assert.equal((await postJson("/chat/send/raw", { Phone: `551191111111${last}`, Message: {} })).status, 200);
+  const blocked = await postJson("/chat/send/carousel", { Phone: "5511911111119", Body: "Over limit" });
+  assert.equal(blocked.status, 429);
+  assert.equal(gateway.sends().length, 1);
+});
+
+await check("multipart /chat/send/voice respects the reply window, spacing and daily limit", async () => {
+  await event("PairSuccess", { ID: "5511900000000:7@s.whatsapp.net" });
+  const sendVoice = (phone: string): Promise<Response> => {
+    const form = new FormData();
+    form.set("Phone", phone);
+    form.set("Audio", new Blob(["ogg-bytes"], { type: "audio/ogg" }), "voice.ogg");
+    return call("/chat/send/voice", { method: "POST", headers: { token: "t1" }, body: form });
+  };
+
+  // Groups pass straight through.
+  assert.equal((await sendVoice("120363000000000000@g.us")).status, 200);
+  assert.equal(gateway.sends().length, 1);
+
+  // First cold voice note takes the free turn and consumes one daily slot.
+  assert.equal((await sendVoice("5511911111111")).status, 200);
+  assert.equal(gateway.sends().length, 2);
+
+  // A second cold voice note during the gap cannot be queued and must not consume a daily slot.
+  const refusedQueue = await sendVoice("5511922222222");
+  assert.equal(refusedQueue.status, 400);
+  assert.match(await refusedQueue.text(), /cannot be queued/);
+  assert.equal(gateway.sends().length, 2);
+
+  // A reply to someone who wrote within 24h goes straight through even during the gap.
+  await wrote("5511933333333@s.whatsapp.net");
+  assert.equal((await sendVoice("5511933333333")).status, 200);
+  assert.equal(gateway.sends().length, 3);
+
+  // Fill the remaining 4 daily slots (limit = 5 for a new number, slot 1 was 5511911111111).
+  for (const last of [4, 5, 6, 7]) await send(`551191111111${last}`);
+  const refusedLimit = await sendVoice("5511911111119");
+  assert.equal(refusedLimit.status, 429);
+  assert.equal(gateway.sends().length, 3);
 });
 
 upstream.close();
