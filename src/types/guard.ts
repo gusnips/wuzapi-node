@@ -188,7 +188,8 @@ export interface GuardMedia extends DownloadMediaResponse {
  * - `code_just_sent`: this phone got a code less than a minute ago.
  * - `wrong_code`: the code is wrong, expired or already used.
  * - `daily_limit`: the number wrote to all the new people it can today.
- * - `id_taken`: another app already used this `Id` on the number that sends. Use a new one.
+ * - `id_taken`: this `Id` already belongs to another message, of yours or of an app that sends from
+ *   the same number. Nothing left. Use a new one.
  * - `being_sent`: the message with this `Id` is leaving right now.
  * - `not_waiting`: too late to cancel.
  * - `not_sent`: the message didn't leave.

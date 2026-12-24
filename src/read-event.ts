@@ -73,6 +73,7 @@ export interface NumberRef {
 /**
  * Why a number stopped working.
  * - `connection_lost`: it dropped and did not come back.
+ * - `session_closed`: somebody closed its session in wuzapi. Only a person connects it again.
  * - `wuzapi_unreachable`: wuzapi itself does not answer.
  * - `unlinked`: it left the phone's linked devices.
  * - `session_ended`: the link is gone and WhatsApp's reason never got here.
@@ -81,6 +82,7 @@ export interface NumberRef {
  */
 export const DOWN_REASONS = [
   "connection_lost",
+  "session_closed",
   "wuzapi_unreachable",
   "unlinked",
   "session_ended",

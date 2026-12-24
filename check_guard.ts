@@ -618,6 +618,23 @@ await check("the same Id is one message for a reply and for a group too", async 
   }
 });
 
+await check("one Id for two messages is refused, never answered as sent", async () => {
+  await wrote("5511911111111@s.whatsapp.net");
+  await wrote("5511987654321@s.whatsapp.net");
+  assert.equal((await text("t1", "5511987654321", "ORDER-55")).data.Details, "Sent");
+  for (const to of ["1203@g.us", "5511911111111"])
+    assert.deepEqual((await text("t1", to, "ORDER-55")).data, { Code: "id_taken" });
+  const photo = { Phone: "5511987654321", Image: "data:image/png;base64,AA==", Id: "ORDER-55" };
+  assert.equal((await ask("/chat/send/image", { token: "t1" }, "POST", photo)).status, 409);
+  // The same person, written without the ninth digit.
+  assert.equal((await text("t1", "551187654321", "ORDER-55")).data.Details, "Sent");
+  // The same holds for one that waits.
+  await text("t1", "5511922222222", "FIRST");
+  assert.equal((await text("t1", "5511933333333", "WAITS")).data.Details, "Queued");
+  assert.deepEqual((await text("t1", "5511944444444", "WAITS")).data, { Code: "id_taken" });
+  assert.equal(gateway.sends().length, 2);
+});
+
 await check("a reply on its way doesn't send the next one to the queue", async () => {
   await wrote("5511911111111@s.whatsapp.net");
   let open = (): void => {};
@@ -1161,7 +1178,7 @@ await check("a borrowed message belongs to the app that asked", async () => {
   // The owner of the shared number can't tell which Ids others used, so the answer says it.
   const clash = await text("t3", "5511944444444", "TWO");
   assert.equal(clash.status, 409);
-  assert.match(clash.error, /Another app used this Id/);
+  assert.deepEqual(clash.data, { Code: "id_taken" });
   assert.equal((await text("t2", "5511922222222", "TWO")).data.Details, "Queued");
 
   assert.equal((await ask("/guard/messages/THREE", { token: "t2" }, "DELETE")).status, 200);
@@ -1812,11 +1829,20 @@ await check("a session its owner closed in wuzapi itself is never opened again",
   await run(3 * DAY, MINUTE);
   assert.equal(gateway.count("/session/connect"), 0);
   // Whoever counts on them hears it once, not every day.
-  assert.deepEqual(notices(told).sort(), ["down u1 connection_lost", "down u3 connection_lost"]);
+  assert.deepEqual(notices(told).sort(), ["down u1 session_closed", "down u3 session_closed"]);
   assert.equal((await ask("/guard/number", { token: "t1" })).data.Status, "disconnected");
   backup.online = true;
   await run(2 * MINUTE);
-  assert.deepEqual(notices(told).slice(2), ["up u3 connection_lost"]);
+  assert.deepEqual(notices(told).slice(2), ["up u3 session_closed"]);
+
+  // An owner who heard that wuzapi was down still hears that this one won't come back by itself.
+  gateway.mute = true;
+  await run(10 * MINUTE, 10_000);
+  Object.assign(backup, { online: false, session: "gone" });
+  gateway.mute = false;
+  await run(DAY + HOUR, MINUTE);
+  assert.deepEqual(notices(told).slice(3), ["down u3 wuzapi_unreachable", "down u3 session_closed"]);
+  assert.equal(gateway.count("/session/connect"), 0);
 });
 
 await check("the pause between two tries grows, then settles", () => {

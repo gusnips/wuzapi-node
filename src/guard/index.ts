@@ -97,7 +97,7 @@ export interface GuardOptions {
 export interface NumberNotice {
   /**
    * - `down`: it lost the connection more than five minutes ago. The guard tries to bring it back
-   *   for a day, unless somebody closed its session in wuzapi.
+   *   for a day. With the reason `session_closed` it doesn't: connect it again by hand.
    * - `restricted`: WhatsApp locked it. Check the phone, then connect it again by hand. With
    *   the reason `reachout_timelock` it is still connected, and only can't write first to people.
    * - `logged_out`: it is not linked anymore. Someone has to link the phone again.
@@ -973,18 +973,24 @@ export class Guard {
       if (kept) this.store.settle(kept, outcome.status, outcome.error, this.now());
       return done(response, outcome.offline);
     };
+    const key = personKey(parsed.recipient);
+    /** The same route to the same recipient, however the address is written. */
+    const isThisOne = ({ numberId, person, path }: MessageRow): boolean =>
+      path === url.pathname &&
+      this.store.resolve(numberId, person) ===
+        this.store.resolve(numberId, key ?? parsed.recipient);
     /** The answer for an Id that was used before. Null when this one may leave. */
     const usedId = (): Attempt | null => {
       const earlier = this.store.asked(askedBy, messageId);
-      if (earlier && earlier.status !== "failed" && earlier.status !== "canceled")
-        return { response: signed(this.repeat(earlier), earlier.numberId, askedBy), offline: false };
       const taken = this.store.message(sender.id, messageId);
-      if (!taken || taken.askedBy === askedBy) return null;
+      const isOver = !earlier || earlier.status === "failed" || earlier.status === "canceled";
+      if (!isOver && isThisOne(earlier))
+        return { response: signed(this.repeat(earlier), earlier.numberId, askedBy), offline: false };
+      if (isOver && (!taken || taken.askedBy === askedBy)) return null;
       return done(
-        refuse(409, "id_taken", "Another app used this Id on the number that sends. Use a new Id.")
+        refuse(409, "id_taken", "This Id already belongs to another message. Use a new Id.")
       );
     };
-    const key = personKey(parsed.recipient);
     // Groups are not covered, and neither is a number that never had a phone.
     if (!key || !this.store.number(sender.id)?.phone)
       return usedId() ?? straight(parsed.recipient);
@@ -1487,12 +1493,11 @@ export class Guard {
    */
   private closed(number: NumberRow, since: number): void {
     this.outages.delete(number.id);
-    const { toldAt } = number;
-    Object.assign(number, { state: "stopped", toldAt: toldAt ?? this.now() });
-    if (toldAt === null) Object.assign(number, { stateAt: since, reason: "connection_lost" });
+    const stateAt = number.toldAt === null ? since : number.stateAt;
+    Object.assign(number, { state: "stopped", stateAt, reason: "session_closed", toldAt: this.now() });
     this.store.saveNumber(number);
-    // Whoever counts on it hears it once.
-    if (toldAt === null) this.tellOwner(number, "down", since, "connection_lost");
+    // Once, also when its owner already heard that it was out: now it is theirs to connect.
+    this.tellOwner(number, "down", stateAt, "session_closed");
   }
 
   /**
@@ -1677,7 +1682,10 @@ export class Guard {
     if (!used) return;
     const said = {
       up: "works again",
-      down: "lost its connection to WhatsApp",
+      down:
+        reason === "session_closed"
+          ? "was disconnected in wuzapi. Connect it again to use it"
+          : "lost its connection to WhatsApp",
       restricted:
         reason === "reachout_timelock"
           ? "was restricted by WhatsApp. It can answer people, but not write first to them"
