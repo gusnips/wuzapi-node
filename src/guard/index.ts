@@ -17,8 +17,8 @@
  *
  * The guard also brings back a number that lost its connection, and tells the owner
  * when it can't. It never reconnects one that WhatsApp restricted, that left the
- * phone's linked devices, that someone disconnected on purpose, or that nobody uses
- * through the guard.
+ * phone's linked devices, whose session somebody closed, or that nobody uses through
+ * the guard.
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -88,7 +88,8 @@ export interface GuardOptions {
 
 export interface NumberNotice {
   /**
-   * - `down`: it lost the connection more than five minutes ago. The guard keeps trying for a day.
+   * - `down`: it lost the connection more than five minutes ago. The guard tries to bring it back
+   *   for a day, unless somebody closed its session in wuzapi.
    * - `restricted`: WhatsApp locked it. Check the phone, then connect it again by hand. With
    *   the reason `reachout_timelock` it is still connected, and only can't write first to people.
    * - `logged_out`: it is not linked anymore. Someone has to link the phone again.
@@ -186,8 +187,8 @@ interface Route {
 interface Outage {
   since: number;
   lookAt: number;
-  /** Looks in a row that found wuzapi without a session for it. One can be wuzapi starting. */
-  gone: number;
+  /** Since when wuzapi has no session for it. */
+  goneAt: number | null;
   firstTryAt: number | null;
   /** No new try before this. */
   tryAt: number;
@@ -511,6 +512,7 @@ export class Guard {
       if (removed && method === "DELETE" && response.ok) this.removed(removed);
       if (method === "POST" && path.startsWith("/session/"))
         await this.byHand(path, tokenOf(request, url), response.status);
+      else if (response.ok) this.meetOnce(tokenOf(request, url));
       return response;
     } catch (error) {
       this.log(`${request.method} ${url.pathname}: ${String(error)}`);
@@ -656,6 +658,14 @@ export class Guard {
       this.up(number, live);
     if (first) await this.importChats(id, token);
     return { id, online, linked: this.isLinked(number) };
+  }
+
+  /** An app that only reads through the guard counts on its number too. */
+  private meetOnce(token: string): void {
+    if (!token || this.store.numberWith(token)?.used) return;
+    this.senderOf(token).catch((error: unknown) =>
+      this.log(`wuzapi did not say whose token this is: ${String(error)}`)
+    );
   }
 
   /** wuzapi keeps the old phone after a logout, so the phone alone doesn't say it. */
@@ -1266,12 +1276,18 @@ export class Guard {
     if (connection === "restricted") return this.restrict(id, reason);
     // With a global webhook, events come for users that have nothing to do with the guard.
     if (!used) return;
+    if (event.gaveUp) this.gaveUp(id);
     if (connection === "up") void this.look(id);
     // The old link also ends when a restricted or stopped number is linked again. That is not news.
     else if (this.canComeBack(state)) {
       if (connection === "logged_out") this.down(id, "logged_out", reason);
       else this.outageOf(id);
     }
+  }
+
+  private gaveUp(id: string): void {
+    const number = this.store.number(id);
+    if (number && this.canComeBack(number.state)) this.store.saveNumber({ ...number, dropped: true });
   }
 
   /** The others wait for a person: reconnecting them is useless, or makes a restriction worse. */
@@ -1284,7 +1300,7 @@ export class Guard {
     const outage = this.outages.get(id) ?? {
       since: now,
       lookAt: now + LOOK_MS,
-      gone: 0,
+      goneAt: null,
       firstTryAt: null,
       tryAt: 0,
       mine: false,
@@ -1365,12 +1381,18 @@ export class Guard {
       await this.call("/session/disconnect", { token }, {}).catch(() => {});
       return;
     }
-    outage.gone = session === "gone" ? outage.gone + 1 : 0;
+    outage.goneAt = session === "gone" ? (outage.goneAt ?? now) : null;
+    if (outage.goneAt !== null && !number.dropped) {
+      outage.lookAt = now + LOOK_MS;
+      // Its event may be on the way, or wuzapi is starting.
+      if (now >= outage.goneAt + GRACE_MS) this.closed(number, outage.since);
+      return;
+    }
     const news = outage.since + GRACE_MS;
     if (now >= news && number.toldAt === null)
       this.down(id, "down", live ? "connection_lost" : "wuzapi_unreachable", outage.since);
 
-    if (now >= news || outage.gone > 1) outage.firstTryAt ??= now;
+    if (now >= news || session === "gone") outage.firstTryAt ??= now;
     if (outage.firstTryAt === null) {
       outage.lookAt = now + LOOK_MS;
       return;
@@ -1387,6 +1409,20 @@ export class Guard {
     }
     outage.lookAt = outage.tryAt > now ? outage.tryAt : now + pause;
     if (now < news) outage.lookAt = Math.min(outage.lookAt, news);
+  }
+
+  /**
+   * wuzapi has no session for the number, and never said that it gave up on one. So somebody
+   * closed it, maybe without knowing about the guard, and only a person opens it again.
+   */
+  private closed(number: NumberRow, since: number): void {
+    this.outages.delete(number.id);
+    const { toldAt } = number;
+    Object.assign(number, { state: "stopped", toldAt: toldAt ?? this.now() });
+    if (toldAt === null) Object.assign(number, { stateAt: since, reason: "connection_lost" });
+    this.store.saveNumber(number);
+    // Whoever counts on it hears it once.
+    if (toldAt === null) this.tellOwner(number, "down", since, "connection_lost");
   }
 
   /**
@@ -1422,7 +1458,8 @@ export class Guard {
     const { id, state, toldAt, stateAt, reason } = number;
     const wasOut = this.outages.delete(id) || state !== "up";
     if (live.phone) this.usePhone(number, live.phone, state === "logged_out");
-    Object.assign(number, { name: live.name || number.name, state: "up", reason: null, toldAt: null });
+    Object.assign(number, { state: "up", reason: null, toldAt: null, dropped: false });
+    number.name = live.name || number.name;
     if (state !== "up") number.stateAt = this.now();
     this.store.saveNumber(number);
     // It is back, but not all the way.
@@ -1547,7 +1584,7 @@ export class Guard {
   private saveByHand(number: NumberRow, state: NumberRow["state"]): void {
     // Whoever heard that it was out still hears when it is back, since the first moment.
     const stateAt = number.toldAt === null ? this.now() : number.stateAt;
-    this.store.saveNumber({ ...number, state, stateAt });
+    this.store.saveNumber({ ...number, state, stateAt, dropped: false });
   }
 
   /** Nobody acts on the first word every time. */
@@ -1821,12 +1858,17 @@ export class Guard {
     return answer(404, "Not found");
   }
 
-  /** Learns a number's name and token, so it can be a backup before any app sends with it. */
+  /**
+   * Learns a number's name and token, so it can be a backup before any app sends with it. Being
+   * on the list doesn't make it the guard's business: its owner may never have heard of the guard.
+   * Posting its events here does. The address has the key, so nobody gets there by accident.
+   */
   private adopt(user: Json): void {
     const [name, token] = [text(user.name), text(user.token)];
     const number = this.numberFor(text(user.id), text(user.jid) ? "established" : "new");
-    if (number.name !== name || number.token !== token)
-      this.store.saveNumber({ ...number, name, token });
+    const used = number.used || text(user.webhook).includes(this.eventsPath);
+    if (number.name !== name || number.token !== token || number.used !== used)
+      this.store.saveNumber({ ...number, name, token, used });
   }
 
   private state(users: Json[]): Response {
@@ -1896,8 +1938,8 @@ export class Guard {
     let { nextAge } = number;
     // With no phone linked, this is about the one that links next.
     if (age) nextAge = this.isLinked(number) ? null : age;
-    this.store.saveNumber({ ...number, settings, nextAge });
-    // From here on others count on it, so the guard keeps it connected.
+    this.store.saveNumber({ ...number, settings, nextAge, used: true });
+    // From here on others count on it.
     if (backup) this.store.saveNumber({ ...this.numberFor(backup, "established"), used: true });
     return answer(200, settings);
   }

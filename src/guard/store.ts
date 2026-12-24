@@ -65,6 +65,8 @@ export interface NumberRow {
    * the backup. Until then it is none of the guard's business, even when events mention it.
    */
   used: boolean;
+  /** wuzapi gave up on its session. One that is gone without this was closed by somebody. */
+  dropped: boolean;
   /** What the owner said about the phone that links next. Today's limit doesn't change with it. */
   nextAge: NumberAge | null;
   /** WhatsApp lets it answer, but not write first to people, until then. */
@@ -150,6 +152,7 @@ const ADDED_COLUMNS = [
   ["numbers", "told_at", "INTEGER"],
   ["numbers", "met", "INTEGER"],
   ["numbers", "used", "INTEGER"],
+  ["numbers", "dropped", "INTEGER"],
   ["numbers", "next_age", "TEXT"],
   ["numbers", "locked_until", "INTEGER"],
   ["messages", "asked_by", "TEXT"],
@@ -157,7 +160,7 @@ const ADDED_COLUMNS = [
 /** Until then a number with a token had its chats read, and every message left from the number that asked. */
 const FILL_COLUMNS = `
 UPDATE numbers SET met = token IS NOT NULL WHERE met IS NULL;
-UPDATE numbers SET used = token IS NOT NULL WHERE used IS NULL;
+UPDATE numbers SET used = met WHERE used IS NULL;
 UPDATE messages SET asked_by = number_id WHERE asked_by IS NULL;
 CREATE INDEX IF NOT EXISTS messages_asked ON messages (asked_by, message_id);
 `;
@@ -196,6 +199,7 @@ function toNumber(row: Row): NumberRow {
     toldAt: int(row.told_at),
     met: row.met === 1,
     used: row.used === 1,
+    dropped: row.dropped === 1,
     nextAge: isAge(row.next_age) ? row.next_age : null,
     lockedUntil: int(row.locked_until),
   };
@@ -300,6 +304,7 @@ export class GuardStore {
       toldAt: null,
       met: false,
       used: false,
+      dropped: false,
       nextAge: null,
       lockedUntil: null,
     };
@@ -314,8 +319,8 @@ export class GuardStore {
       .prepare(
         `INSERT OR REPLACE INTO numbers (id, name, token, phone, backup, settings, first_seen_at,
            restricted_at, turn_person, turn_at, free_at, last_event_at, state, state_at, reason,
-           told_at, met, used, next_age, locked_until)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           told_at, met, used, dropped, next_age, locked_until)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         number.id,
@@ -336,6 +341,7 @@ export class GuardStore {
         number.toldAt,
         number.met ? 1 : 0,
         number.used ? 1 : 0,
+        number.dropped ? 1 : 0,
         number.nextAge,
         number.lockedUntil
       );
