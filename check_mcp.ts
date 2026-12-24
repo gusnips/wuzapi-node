@@ -30,6 +30,8 @@ const wuzapi = {
   /** What the next sends answer. */
   sending: "Sent" as "Sent" | "Queued" | "limit",
   webhook: null as Json | null,
+  /** What the guard says about the number, over the answer below. */
+  number: {} as Json,
   asked: [] as { method: string; path: string; body: Json | null; host: string | null }[],
 };
 const logs: string[] = [];
@@ -86,6 +88,8 @@ function answer(path: string, body?: Json): Response {
     const lid = wuzapi.lids[pathname.slice("/user/lid/".length)];
     return lid ? reply(200, { lid }) : reply(404, "LID not found for this number");
   }
+  if (pathname === "/session/status")
+    return reply(200, { connected: wuzapi.online, loggedIn: wuzapi.online });
   if (pathname === "/user/contacts") return reply(200, wuzapi.contacts);
   if (pathname === "/user/check")
     return reply(200, {
@@ -130,15 +134,17 @@ async function guard(request: Request): Promise<Response> {
         Id: "u1",
         Phone: null,
         Status: "none",
+        RestrictedUntil: null,
         Backup: { Phone: "5511900000001", Status: "connected" },
         CanSend: true,
         Limit: 20,
         UsedToday: 3,
         Waiting: 1,
+        ...wuzapi.number,
       });
     case "GET /guard/messages?status=queued":
       return reply(200, [
-        { Id: "Q1", Phone: "14155550100", Status: "queued", Type: "text", Timestamp: clock / 1000 },
+        { Id: "Q1", Phone: "14155550100", Status: "queued", Type: "text", Preview: "Hi", Timestamp: clock / 1000 },
       ]);
     case "DELETE /guard/messages/Q1":
       return reply(200, { Details: "Canceled" });
@@ -423,6 +429,19 @@ const number = await use("number_status");
 assert.equal(number.status, "none");
 assert.equal(number.canSend, true);
 assert.deepEqual(number.backup, { phone: "5511900000001", status: "connected" });
+wuzapi.number = { Status: "restricted" };
+assert.match(String((await use("number_status")).note), /still go out/);
+wuzapi.online = false;
+assert.match(String((await use("number_status")).note), /nothing leaves from it.*on the phone/);
+wuzapi.number = { Status: "restricted", RestrictedUntil: clock / 1000 };
+const locked = await use("number_status");
+assert.equal(locked.restrictedUntil, new Date(clock).toISOString());
+assert.match(String(locked.note), /reconnects/);
+wuzapi.number = { Status: "connected" };
+assert.equal((await use("number_status")).note, undefined);
+Object.assign(wuzapi, { online: true, number: {} });
+ok("a restricted number says what still works, and who has to act");
+
 assert.deepEqual(await use("check_number", { phone: "5511987654321" }), {
   phone: "551187654321",
   hasWhatsApp: true,
@@ -433,7 +452,7 @@ assert.deepEqual(await use("check_number", { phone: "14155550100" }), {
   hasWhatsApp: false,
 });
 assert.deepEqual(await use("list_queued_messages"), {
-  messages: [{ id: "Q1", to: "14155550100", type: "text", scheduledAt: new Date(clock).toISOString() }],
+  messages: [{ id: "Q1", to: "14155550100", type: "text", preview: "Hi", scheduledAt: new Date(clock).toISOString() }],
 });
 assert.deepEqual(await use("cancel_queued_message", { id: "Q1" }), { id: "Q1", status: "canceled" });
 assert.equal((await use("send_otp", { to: "14155550100" })).code, "123456");

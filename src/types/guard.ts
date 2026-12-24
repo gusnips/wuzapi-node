@@ -9,7 +9,9 @@ export type { NumberAge };
  * - `none`: no phone was ever linked.
  * - `connected`: ready to send.
  * - `disconnected`: a phone is linked, and the connection dropped.
- * - `restricted`: WhatsApp stopped the number. Its owner has to check WhatsApp on the phone.
+ * - `restricted`: WhatsApp limits the number. Either it still answers people and can't write first
+ *   to anyone, which ends by itself, or it is stopped and its owner has to check WhatsApp on the
+ *   phone. `/session/status` tells them apart: only the first one is connected.
  */
 export type GuardNumberStatus = "none" | "connected" | "disconnected" | "restricted";
 
@@ -19,9 +21,14 @@ export interface GuardNumber {
   /** The linked phone. Null when there is none. */
   Phone: string | null;
   Status: GuardNumberStatus;
+  /** When it may write first to people again, in Unix seconds. Null when WhatsApp gave no end. */
+  RestrictedUntil: number | null;
   /** The number that sends while this one can't. Null when none was chosen. */
   Backup: { Phone: string | null; Status: GuardNumberStatus } | null;
-  /** A message can leave right now, from this number or from its backup. */
+  /**
+   * A message to someone new can leave right now, from this number or from its backup. It doesn't
+   * look at the daily limit.
+   */
   CanSend: boolean;
   /** How many new people the number that sends may write to in a day. */
   Limit: number;
@@ -33,7 +40,7 @@ export interface GuardNumber {
 export interface UpdateGuardNumberRequest {
   /**
    * How long the phone that links next has used WhatsApp: just activated, a few weeks, or months.
-   * A newer number may write to fewer new people a day.
+   * A newer number may write to fewer new people a day. The phone linked now keeps its limit.
    */
   Age: NumberAge;
 }
@@ -65,6 +72,8 @@ export interface GuardMessage {
   Type: string;
   /** The WuzAPI user id of the number that sends it: this one, or its backup. */
   From: string;
+  /** The first words, only while the message waits. */
+  Preview?: string;
   Error?: string;
 }
 
@@ -179,8 +188,11 @@ export interface GuardMedia extends DownloadMediaResponse {
  * - `code_just_sent`: this phone got a code less than a minute ago.
  * - `wrong_code`: the code is wrong, expired or already used.
  * - `daily_limit`: the number wrote to all the new people it can today.
+ * - `id_taken`: another app already used this `Id` on the number that sends. Use a new one.
+ * - `being_sent`: the message with this `Id` is leaving right now.
+ * - `not_waiting`: too late to cancel.
  * - `not_sent`: the message didn't leave.
- * - `unavailable`: the number is offline, or WuzAPI didn't answer.
+ * - `unavailable`: the number can't do it now, or WuzAPI didn't answer.
  * - `may_have_arrived`: nobody knows whether the message left, so look before you send it again.
  * - `bad_address`: the guard can't send events to that URL. The message says why.
  * - `bad_method`: the route doesn't take that HTTP method.
@@ -197,6 +209,9 @@ export type GuardRefusalCode =
   | "code_just_sent"
   | "wrong_code"
   | "daily_limit"
+  | "id_taken"
+  | "being_sent"
+  | "not_waiting"
   | "not_sent"
   | "unavailable"
   | "may_have_arrived"

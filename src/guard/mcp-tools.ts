@@ -182,32 +182,56 @@ function mediaBody(args: Json): Json {
   };
 }
 
+const RECONNECTS =
+  "The guard reconnects a number that dropped. If it stays like this, a person can link the phone " +
+  "again at /guard/ on this server.";
+
+/** What still works, and who has to act, when a number is not simply connected. */
+async function noteOn(door: Door, { Status, RestrictedUntil }: Json): Promise<string | null> {
+  if (Status === "connected") return null;
+  if (Status === "disconnected") return RECONNECTS;
+  if (Status === "none")
+    return "A person has to link a phone. They can do it at /guard/ on this server.";
+  const { connected, loggedIn } = object(await door.wuzapi("/session/status"));
+  if (connected === true && loggedIn === true)
+    return (
+      "WhatsApp stopped this number from writing first to people. Replies to people who wrote in " +
+      "the last 24 hours and group messages still go out. Other messages leave from the backup, or " +
+      "wait until the restriction ends. Nobody has to do anything."
+    );
+  // Only a restriction that ends by itself has an end.
+  if (RestrictedUntil != null) return RECONNECTS;
+  return (
+    "WhatsApp stopped this number, and nothing leaves from it. Its owner has to open WhatsApp on " +
+    "the phone and check that it works, then reconnect it at /guard/ on this server."
+  );
+}
+
 const statusTool: Tool = {
   name: "number_status",
   title: "Get the number's status",
   description:
     "This number's current state: `connected` (ready to send), `disconnected` (the connection " +
-    "dropped), `restricted` (WhatsApp stopped the number; the owner has to check WhatsApp on the " +
-    "phone) or `none` (no phone linked). `canSend` is true when a message can leave, from this " +
-    "number or from its backup. It also says how many new people the number may write to today, " +
-    "how many it already did, and how many messages wait.",
+    "dropped), `restricted` (WhatsApp limits it, and `note` says what still works) or `none` (no " +
+    "phone linked). `canSend` is true when a message to someone new can leave, from this number or " +
+    "from its backup. It also says how many new people the number may write to today, how many it " +
+    "already did, and how many messages wait.",
   annotations: READS,
   input: {},
   run: async (door) => {
     const number = object(await door.guard("GET", "/guard/number"));
     const backup = object(number.Backup);
-    const status = text(number.Status);
+    const note = await noteOn(door, number);
     return {
       phone: number.Phone,
-      status,
+      status: number.Status,
+      ...(number.RestrictedUntil != null && { restrictedUntil: isoOf(number.RestrictedUntil) }),
       canSend: number.CanSend,
       newPeoplePerDay: number.Limit,
       newPeopleToday: number.UsedToday,
       waiting: number.Waiting,
       ...(number.Backup != null && { backup: { phone: backup.Phone, status: backup.Status } }),
-      ...(status !== "connected" && {
-        note: "A person has to link or reconnect the phone. They can do it at /guard/ on this server.",
-      }),
+      ...(note && { note }),
     };
   },
 };
@@ -467,10 +491,11 @@ const listQueued: Tool = {
   run: async (door) => ({
     messages: list(await door.guard("GET", "/guard/messages?status=queued"))
       .map(object)
-      .map(({ Id, Phone, Type, Timestamp }) => ({
+      .map(({ Id, Phone, Type, Preview, Timestamp }) => ({
         id: Id,
         to: Phone,
         type: Type,
+        preview: Preview,
         scheduledAt: isoOf(Timestamp),
       })),
   }),

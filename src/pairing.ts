@@ -67,7 +67,7 @@ export type PairingAnswer =
   | Refusal;
 
 interface LinkedNumber {
-  /** Only the guard knows about `restricted`. */
+  /** `restricted` comes only from the guard: WhatsApp stopped the number. */
   status: "none" | "connected" | "disconnected" | "restricted";
   phone: string | null;
 }
@@ -217,10 +217,13 @@ export class Pairing {
   private async number(options?: RequestOptions): Promise<LinkedNumber> {
     // A backup can send for a number with no phone. This screen links the number's own.
     const guarded = await this.guarded(options);
-    if (guarded) return { status: guarded.Status, phone: guarded.Phone };
+    if (guarded && guarded.Status !== "restricted")
+      return { status: guarded.Status, phone: guarded.Phone };
     const { connected, loggedIn, jid } = await this.client.session.getStatus(options);
-    if (!jid) return { status: "none", phone: null };
-    return { status: connected && loggedIn ? "connected" : "disconnected", phone: phoneOf(jid) };
+    // A restricted number that is online still answers people. The link works, so nobody has to act.
+    if (connected && loggedIn) return { status: "connected", phone: phoneOf(jid) };
+    if (guarded && isStopped(guarded)) return { status: "restricted", phone: guarded.Phone };
+    return jid ? { status: "disconnected", phone: phoneOf(jid) } : { status: "none", phone: null };
   }
 
   /** What the guard knows about the number. Null when WuzAPI answers directly. */
@@ -282,7 +285,7 @@ export class Pairing {
    */
   private async refuseRestricted(known?: Session, options?: ReadOptions): Promise<void> {
     const guarded = await this.guarded(options);
-    if (guarded?.Status !== "restricted") return;
+    if (!guarded || !isStopped(guarded)) return;
     // An age comes only with another phone, and WhatsApp stopped the old one.
     if (!known && (options?.recovered || options?.age)) return;
     this.sessions.delete(keyOf(options));
@@ -383,6 +386,10 @@ export class Pairing {
 }
 
 const AGES: readonly NumberAge[] = ["new", "weeks", "established"];
+
+/** For a number that is offline. One whose restriction has an end comes back without a check. */
+const isStopped = ({ Status, RestrictedUntil }: GuardNumber): boolean =>
+  Status === "restricted" && !RestrictedUntil;
 
 const keyOf = (options?: RequestOptions): string => options?.token ?? "";
 
