@@ -78,5 +78,13 @@ export const NEEDED_EVENTS = [
   "TemporaryBan",
   "QR",
 ];
-/** Older versions of wuzapi refuse to create a user with this one, but skip it when they connect. */
-export const NEWER_EVENTS = ["AccountReachoutTimelock"];
+/**
+ * Asked for only when a number connects. There wuzapi skips the names it doesn't know, but
+ * it refuses to create a user with one. The last three are for the webhooks of the apps.
+ */
+export const CONNECT_EVENTS = [
+  "AccountReachoutTimelock",
+  "ReadReceipt",
+  "StreamReplaced",
+  "OfflineSyncCompleted",
+];

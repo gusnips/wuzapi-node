@@ -1,7 +1,7 @@
 import { render } from "preact";
 import type { ComponentChildren, JSX } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { ApiError, call, NEEDED_EVENTS, NEWER_EVENTS } from "./api.js";
+import { ApiError, call, CONNECT_EVENTS, NEEDED_EVENTS } from "./api.js";
 import type { Message, NumberSettings, PhoneNumber, State } from "./api.js";
 import { dateOf, locale, phoneOf, t, timeOf, untilOf } from "./text.js";
 import "./style.css";
@@ -305,7 +305,7 @@ async function connect(number: PhoneNumber): Promise<void> {
   // Adds what the guard needs to the events an app may already count on.
   const Subscribe = number.events.includes("All")
     ? ["All"]
-    : [...new Set([...number.events, ...NEEDED_EVENTS, ...NEWER_EVENTS])];
+    : [...new Set([...number.events, ...NEEDED_EVENTS, ...CONNECT_EVENTS])];
   const body = { Subscribe, Immediate: true };
   try {
     await call({ token: number.token }, "POST", "/session/connect", body);
