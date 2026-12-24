@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import { object, parseObject, text } from "./events.js";
 import { createChats } from "./mcp-chats.js";
-import { recipient, Refused, TOOLS } from "./mcp-tools.js";
+import { isoOf, recipient, Refused, TOOLS } from "./mcp-tools.js";
 import { personKey } from "./policy.js";
 import type { Json } from "./events.js";
 import type { GuardHost } from "./host.js";
@@ -181,7 +181,7 @@ export function createMcp(
           id: text(Id),
           to,
           status: queued ? "queued" : "sent",
-          ...(queued && { scheduledAt: new Date(Number(Timestamp) * 1000).toISOString() }),
+          ...(queued && { scheduledAt: isoOf(Timestamp) }),
           ...(response.headers.has("x-guard-from") && { sentFrom: "backup number" as const }),
         };
       },

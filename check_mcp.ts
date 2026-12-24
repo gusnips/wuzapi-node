@@ -29,6 +29,7 @@ const wuzapi = {
   sends: [] as { path: string; body: Json; atOnce: boolean }[],
   /** What the next sends answer. */
   sending: "Sent" as "Sent" | "Queued" | "limit",
+  webhook: null as Json | null,
   asked: [] as { method: string; path: string; body: Json | null; host: string | null }[],
 };
 const logs: string[] = [];
@@ -137,7 +138,7 @@ async function guard(request: Request): Promise<Response> {
       });
     case "GET /guard/messages?status=queued":
       return reply(200, [
-        { Id: "Q1", Phone: "14155550100", Status: "queued", Preview: "Hi", Timestamp: clock / 1000 },
+        { Id: "Q1", Phone: "14155550100", Status: "queued", Type: "text", Timestamp: clock / 1000 },
       ]);
     case "DELETE /guard/messages/Q1":
       return reply(200, { Details: "Canceled" });
@@ -148,9 +149,17 @@ async function guard(request: Request): Promise<Response> {
         ? reply(200, { Phone: "14155550100", Valid: true })
         : reply(422, "This code is wrong or has expired.");
     case "GET /guard/webhook":
-      return reply(200, null);
+      return reply(200, wuzapi.webhook);
     case "PUT /guard/webhook":
-      return reply(200, { Url: body?.Url, Events: ["message.received"], Secret: "s" });
+      wuzapi.webhook = {
+        Url: body?.Url,
+        Events: ["message.received"],
+        Enabled: true,
+        Waiting: 0,
+        LastError: null,
+        LastDeliveredAt: clock / 1000,
+      };
+      return reply(200, { ...wuzapi.webhook, Secret: "s" });
     default:
       return reply(404, "Not found");
   }
@@ -424,7 +433,7 @@ assert.deepEqual(await use("check_number", { phone: "14155550100" }), {
   hasWhatsApp: false,
 });
 assert.deepEqual(await use("list_queued_messages"), {
-  messages: [{ id: "Q1", to: "14155550100", preview: "Hi", scheduledAt: new Date(clock).toISOString() }],
+  messages: [{ id: "Q1", to: "14155550100", type: "text", scheduledAt: new Date(clock).toISOString() }],
 });
 assert.deepEqual(await use("cancel_queued_message", { id: "Q1" }), { id: "Q1", status: "canceled" });
 assert.equal((await use("send_otp", { to: "14155550100" })).code, "123456");
@@ -432,6 +441,16 @@ assert.equal((await use("check_otp", { to: "14155550100", code: "123456" })).ver
 await refused("check_otp", { to: "14155550100", code: "000000" }, /wrong or has expired/);
 assert.deepEqual(await use("get_webhook"), { webhook: null });
 assert.equal((await use("set_webhook", { url: "https://x.test/hook" })).secret, "s");
+assert.deepEqual(await use("get_webhook"), {
+  webhook: {
+    url: "https://x.test/hook",
+    events: ["message.received"],
+    enabled: true,
+    waiting: 0,
+    lastError: null,
+    lastDeliveredAt: new Date(clock).toISOString(),
+  },
+});
 assert(wuzapi.asked.every(({ host: name }) => name === "guard.example"));
 assert.deepEqual(logs, []);
 ok("the other tools use the guard's own routes");

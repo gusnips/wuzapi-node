@@ -81,6 +81,9 @@ const SENDS = { ...CHANGES, openWorldHint: true };
 
 const MAX_BATCH_RECIPIENTS = 25;
 
+/** wuzapi and the guard give times in seconds. */
+export const isoOf = (seconds: unknown): string => new Date(Number(seconds) * 1000).toISOString();
+
 const to: Field = {
   type: "string",
   description:
@@ -463,11 +466,11 @@ const listQueued: Tool = {
   run: async (door) => ({
     messages: list(await door.guard("GET", "/guard/messages?status=queued"))
       .map(object)
-      .map(({ Id, Phone, Preview, Timestamp }) => ({
+      .map(({ Id, Phone, Type, Timestamp }) => ({
         id: Id,
         to: Phone,
-        preview: Preview,
-        scheduledAt: new Date(Number(Timestamp) * 1000).toISOString(),
+        type: Type,
+        scheduledAt: isoOf(Timestamp),
       })),
   }),
 };
@@ -629,14 +632,25 @@ const getWebhook: Tool = {
   name: "get_webhook",
   title: "Get the webhook endpoint",
   description:
-    "The address this number's events are sent to, and which events it gets. `webhook` is null " +
-    "when there is none.",
+    "The address this number's events are sent to, which events it gets, and how the deliveries are " +
+    "going. `enabled` is false when the address failed for so long that the guard stopped trying: " +
+    "fix it, then call set_webhook to start again. `webhook` is null when there is none.",
   annotations: READS,
   input: {},
   run: async (door) => {
     const hook = await door.guard("GET", "/guard/webhook");
-    const { Url, Events } = object(hook);
-    return { webhook: hook == null ? null : { url: Url, events: Events } };
+    if (hook == null) return { webhook: null };
+    const { Url, Events, Enabled, Waiting, LastError, LastDeliveredAt } = object(hook);
+    return {
+      webhook: {
+        url: Url,
+        events: Events,
+        enabled: Enabled,
+        waiting: Waiting,
+        lastError: LastError,
+        lastDeliveredAt: LastDeliveredAt == null ? null : isoOf(LastDeliveredAt),
+      },
+    };
   },
 };
 
