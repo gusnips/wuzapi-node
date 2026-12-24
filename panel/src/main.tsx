@@ -3,7 +3,7 @@ import type { ComponentChildren, JSX } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, call, NEEDED_EVENTS, NEWER_EVENTS } from "./api.js";
 import type { Message, NumberSettings, PhoneNumber, State } from "./api.js";
-import { dateOf, locale, phoneOf, t, timeOf } from "./text.js";
+import { dateOf, locale, phoneOf, t, timeOf, untilOf } from "./text.js";
 import "./style.css";
 
 const TOKEN_KEY = "guard-admin-token";
@@ -215,9 +215,16 @@ const nameOf = (number: PhoneNumber): string => number.name || number.id;
 const works = (number: PhoneNumber): boolean =>
   number.connected && number.loggedIn && number.state !== "restricted";
 
+const writesFirst = (number: PhoneNumber): boolean => works(number) && !number.repliesOnly;
+
+/** WhatsApp didn't say when it can write first again, so nobody can say when its queue moves. */
+const isEndless = (number: PhoneNumber): boolean =>
+  number.repliesOnly && number.lockedUntil === null;
+
 function statusOf(number: PhoneNumber): { look: "go" | "wait" | "stop" | "off"; words: string } {
   if (number.state === "restricted") return { look: "stop", words: t.restrictedNow };
-  if (works(number)) return { look: "go", words: t.connected };
+  if (writesFirst(number)) return { look: "go", words: t.connected };
+  if (works(number)) return { look: "wait", words: t.repliesOnly };
   if (!number.phone || number.state === "logged_out") return { look: "off", words: t.notPaired };
   if (number.state === "up" || number.state === "down") return { look: "wait", words: t.offline };
   return { look: "off", words: t.stopped };
@@ -427,6 +434,11 @@ function Queue({ number, sender, numbers, admin, refresh }: { number: PhoneNumbe
     await call({ admin }, "POST", `/guard/api/messages/${id}/cancel`);
     await refresh();
   });
+  const leaves = (message: Message & { at: number }): string => {
+    if (message.status === "sending") return t.sendingNow;
+    const isGuess = message.numberId === number.id && isEndless(number);
+    return isGuess && message.at > Date.now() + 60_000 ? t.later : timeOf(message.at);
+  };
   return (
     <section>
       <h2>{t.queueTitle}</h2>
@@ -436,7 +448,7 @@ function Queue({ number, sender, numbers, admin, refresh }: { number: PhoneNumbe
         <ol class="departures">
           {waiting.map((message) => (
             <li key={message.id}>
-              <time>{message.status === "sending" ? t.sendingNow : timeOf(message.at)}</time>
+              <time>{leaves(message)}</time>
               <span class="who">{phoneOf(message.recipient)}</span>
               <span class="words" title={message.preview}>
                 {message.preview || message.kind}
@@ -456,7 +468,7 @@ function Queue({ number, sender, numbers, admin, refresh }: { number: PhoneNumbe
   );
 }
 
-function SendOne({ number, refresh }: { number: PhoneNumber; refresh: () => Promise<void> }): JSX.Element {
+function SendOne({ number, sender, refresh }: { number: PhoneNumber; sender: PhoneNumber; refresh: () => Promise<void> }): JSX.Element {
   const [phone, setPhone] = useState("");
   const [body, setBody] = useState("");
   const [result, setResult] = useState("");
@@ -468,7 +480,9 @@ function SendOne({ number, refresh }: { number: PhoneNumber; refresh: () => Prom
       "/chat/send/text",
       { Phone: phone.replace(/\D/g, ""), Body: body }
     );
-    setResult(answer.Details === "Queued" ? t.leavesAt(timeOf(answer.Timestamp * 1000)) : t.sent);
+    if (answer.Details !== "Queued") setResult(t.sent);
+    else if (isEndless(sender)) setResult(t.leavesLater);
+    else setResult(t.leavesAt(timeOf(answer.Timestamp * 1000)));
     setBody("");
     await refresh();
   });
@@ -545,7 +559,11 @@ function Backup({ number, numbers, admin, refresh }: { number: PhoneNumber; numb
               ))}
             </select>
           </Field>
-          {backup && !works(backup) && <p class="caution">{t.backupOut(nameOf(backup))}</p>}
+          {backup && !writesFirst(backup) && (
+            <p class="caution">
+              {(works(backup) ? t.backupLocked : t.backupOut)(nameOf(backup))}
+            </p>
+          )}
           <Problem>{error}</Problem>
           <div class="row">
             <Button type="submit" busy={busy} disabled={!dirty}>
@@ -751,14 +769,17 @@ function Detail({ number, state, admin, refresh }: { number: PhoneNumber; state:
   const { numbers } = state;
   const linked = number.phone !== null;
   const hears = number.events.some((event) => event === "Message" || event === "All");
-  const backup = numbers.find((one) => one.id === number.settings.backup && works(one));
-  const sender = works(number) ? number : (backup ?? number);
+  const backup = numbers.find((one) => one.id === number.settings.backup && writesFirst(one));
+  const sender = writesFirst(number) ? number : (backup ?? number);
   const lent = sender !== number;
   const borrowers = numbers.filter((one) => one.settings.backup === number.id).map(nameOf);
   const removeText = borrowers.length
     ? `${t.removeText} ${t.removeBackup(borrowers.join(", "))}`
     : t.removeText;
+  const locked = works(number) && number.repliesOnly;
+  const endless = locked && isEndless(number);
   const again = useAction(async () => {
+    if (endless) await call({ token: number.token }, "POST", "/session/disconnect", {});
     await connect(number);
     // The link takes a second or two to open.
     await new Promise((done) => setTimeout(done, 2500));
@@ -784,7 +805,13 @@ function Detail({ number, state, admin, refresh }: { number: PhoneNumber; state:
             {troubleOf(number)} {lent ? t.throughBackup(nameOf(sender)) : t.nothingLeaves}
           </p>
         )}
-        {linked && !number.loggedIn && !needsPhone && (
+        {locked && (
+          <p class="caution">
+            {t.repliesOnlyText(number.lockedUntil === null ? null : untilOf(number.lockedUntil))}{" "}
+            {lent ? t.othersLeave(nameOf(sender)) : t.othersWait} {endless && t.lockOver}
+          </p>
+        )}
+        {(endless || (linked && !number.loggedIn && !needsPhone)) && (
           <div class="row">
             <Button busy={again.busy} onClick={() => void again.run()}>
               {t.connectAgain}
@@ -793,7 +820,7 @@ function Detail({ number, state, admin, refresh }: { number: PhoneNumber; state:
         )}
         <Problem>{again.error}</Problem>
         {!linked && lent && <p class="help">{t.borrows(nameOf(sender))}</p>}
-        {works(number) && number.restrictedAt && Date.now() - number.restrictedAt < 30 * 86_400_000 && (
+        {writesFirst(number) && number.restrictedAt && Date.now() - number.restrictedAt < 30 * 86_400_000 && (
           <p class="caution">{t.restricted(dateOf(number.restrictedAt))}</p>
         )}
         {linked && !hears && <p class="caution">{t.deafNumber}</p>}
@@ -802,7 +829,7 @@ function Detail({ number, state, admin, refresh }: { number: PhoneNumber; state:
       {(linked || lent) && (
         <Queue number={number} sender={sender} numbers={numbers} admin={admin} refresh={refresh} />
       )}
-      {works(sender) && <SendOne number={number} refresh={refresh} />}
+      {works(sender) && <SendOne number={number} sender={sender} refresh={refresh} />}
       <Backup number={number} numbers={numbers} admin={admin} refresh={refresh} />
       <Rules number={number} admin={admin} refresh={refresh} />
       {(linked || lent) && <Recent id={number.id} state={state} />}

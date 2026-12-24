@@ -12,6 +12,10 @@ export interface PhoneNumber {
   connected: boolean;
   loggedIn: boolean;
   state: NumberState | null;
+  /** WhatsApp lets it answer, but not write first to people. */
+  repliesOnly: boolean;
+  /** When that ends. Null when WhatsApp didn't say. */
+  lockedUntil: number | null;
   events: string[];
   settings: NumberSettings;
   recommended: number;
