@@ -518,6 +518,7 @@ await check("an app registers once, sees its secret once, and can change it", as
   await says("A1");
   assert.equal(app.got.length, 0);
   assert.equal(await webhooks.handle(new Request("http://guard/guard/other"), "/other"), null);
+  partly(await ask("PATCH", {}), { code: 405, data: { Code: "bad_method" } });
 });
 
 await check("what arrives is signed, and the app can check it", async () => {
@@ -671,6 +672,7 @@ await check(
       askedBy: "u1",
       numberId: "u1",
       messageId: "Q1",
+      recipient: ANA,
       status: "sent",
       error: null,
     });
@@ -775,7 +777,8 @@ await check("an address can't point into the guard's own network", async () => {
   };
   const resolve = async (name: string): Promise<string[]> => names[name] ?? [];
   const save = async (Url: string): Promise<[number, string]> => {
-    const { code, error } = await ask("PUT", { Url });
+    const { code, data, error } = await ask("PUT", { Url });
+    if (code !== 200) assert.equal(data.Code, "bad_address");
     return [code, error];
   };
   start({ resolve });
@@ -935,7 +938,13 @@ await check(
 await check("a queued message's outcome goes to the app that asked", async () => {
   await register("/a");
   await register("/b", "t2");
-  const outcome = { askedBy: "u1", numberId: "u2", messageId: "Q1", error: null };
+  const outcome = {
+    askedBy: "u1",
+    numberId: "u2",
+    messageId: "Q1",
+    recipient: "+55 11 98888-7777",
+    error: null,
+  };
   webhooks.onOutcome({ ...outcome, status: "failed", error: "WhatsApp said no" });
   await settle();
   now += SECOND;
@@ -944,19 +953,17 @@ await check("a queued message's outcome goes to the app that asked", async () =>
   webhooks.onOutcome({ ...outcome, status: "sent" });
   await settle();
   assert.equal(app.on("/b").length, 0);
-  const sentFrom = { id: "u2", phone: "14155550100" };
+  const message = {
+    messageId: "Q1",
+    to: "+55 11 98888-7777",
+    sentFrom: { id: "u2", phone: "14155550100" },
+  };
   assert.deepEqual(
     app.on("/a").map(({ type, data }) => [type, data]),
     [
-      [
-        "message.failed",
-        { messageId: "Q1", sentFrom, status: "failed", error: "WhatsApp said no" },
-      ],
-      [
-        "message.failed",
-        { messageId: "Q1", sentFrom, status: "failed", error: "WhatsApp said no" },
-      ],
-      ["message.sent", { messageId: "Q1", sentFrom }],
+      ["message.failed", { ...message, status: "failed", error: "WhatsApp said no" }],
+      ["message.failed", { ...message, status: "failed", error: "WhatsApp said no" }],
+      ["message.sent", message],
     ]
   );
 });
@@ -1026,10 +1033,13 @@ await check("a file that can't come says why", async () => {
   partly(await getFile("F1"), { code: 503, data: { Code: "unavailable" } });
   wuzapi.file = says500("something odd");
   partly(await getFile("F1"), { code: 502, data: { Code: "not_fetched" } });
+  // How the guard says that wuzapi is down, and what happens when wuzapi goes silent halfway.
+  wuzapi.file = (): Response => Response.json({ code: 502, success: false }, { status: 502 });
+  partly(await getFile("F1"), { code: 503, data: { Code: "unavailable" } });
   wuzapi.file = (): never => {
     throw new Error("socket closed");
   };
-  partly(await getFile("F1"), { code: 502, data: { Code: "not_fetched" } });
+  partly(await getFile("F1"), { code: 503, data: { Code: "unavailable" } });
   // The sender said 48 KB.
   wuzapi.file = handsOver("A".repeat(Math.ceil((MAX_MEDIA_BYTES * 4) / 3) + 8192));
   partly(await getFile("F1"), { code: 413, data: { Code: "too_large" } });
