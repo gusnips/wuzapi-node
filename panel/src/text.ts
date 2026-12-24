@@ -21,8 +21,15 @@ const en = {
   back: "All numbers",
   connected: "Connected",
   offline: "Offline",
-  offlineText: "wuzapi lost the connection and is trying to get it back. Messages wait until then.",
+  offlineText: "This number lost its connection. The guard tries to bring it back for a day.",
+  stopped: "Disconnected",
+  stoppedText: "This number is disconnected, and stays that way until you connect it.",
   notPaired: "Not linked",
+  loggedOutText: "This number is not linked to its phone anymore. Link it again below.",
+  nothingLeaves: "Meanwhile, nothing goes out.",
+  throughBackup: (name: string) => `Meanwhile, new messages go out from ${name}.`,
+  borrows: (name: string) => `Its messages go out from ${name} until you link a phone.`,
+  connectAgain: "Connect again",
   waitingCount: (n: number) => (n === 1 ? "1 waiting" : `${n} waiting`),
 
   pairTitle: "Link your phone",
@@ -49,6 +56,9 @@ const en = {
   sendingNow: "now",
   cancelMessage: "Cancel",
   newPeople: (used: number, limit: number) => `${used} of ${limit} new people today`,
+  restrictedNow: "Restricted",
+  restrictedText: (date: string) =>
+    `WhatsApp restricted this number on ${date}. The guard keeps it disconnected, because coming back too soon makes it worse. When WhatsApp works on the phone again, connect it here.`,
   restricted: (date: string) =>
     `WhatsApp restricted this number on ${date}. Its daily limit went back to the start and grows again from there.`,
 
@@ -57,6 +67,17 @@ const en = {
   send: "Send",
   sent: "Sent.",
   leavesAt: (time: string) => `In the queue. It leaves at about ${time}.`,
+  fromNumber: (name: string) => `From ${name}`,
+  askedBy: (name: string) => `Asked by ${name}`,
+  removedNumber: "a number you removed",
+
+  backupTitle: "Backup number",
+  backupText:
+    "When this number has no connection, its messages go out from the backup. They follow the backup's queue and daily limit, and people see the backup's number.",
+  backupLabel: "Send from",
+  backupNone: "No backup",
+  backupEmpty: "Add another number, and it can send for this one.",
+  backupOut: (name: string) => `${name} has no connection now, so it can't send for this number.`,
 
   rulesTitle: "Sending rules",
   age: "How long has this number been in use?",
@@ -104,6 +125,8 @@ const en = {
   logOutText: "Messages stop until you link a phone again.",
   remove: "Remove this number",
   removeText: "Deletes it from wuzapi, with its link, its saved chats and its token.",
+  removeBackup: (names: string) =>
+    `It is the backup of ${names}. What they have waiting here will not be sent.`,
   confirmLogOut: "Unlink",
   confirmRemove: "Remove",
   keep: "Keep it",
@@ -142,8 +165,15 @@ const pt: Text = {
   back: "Todos os números",
   connected: "Conectado",
   offline: "Sem conexão",
-  offlineText: "O wuzapi perdeu a conexão e está tentando voltar. Até lá, as mensagens esperam.",
+  offlineText: "Este número perdeu a conexão. O guard fica um dia tentando reconectar.",
+  stopped: "Desconectado",
+  stoppedText: "Este número está desconectado e só volta quando você conectar.",
   notPaired: "Sem celular",
+  loggedOutText: "Este número não está mais conectado ao celular. Conecte de novo aqui embaixo.",
+  nothingLeaves: "Enquanto isso, nada sai.",
+  throughBackup: (name) => `Enquanto isso, as mensagens novas saem por ${name}.`,
+  borrows: (name) => `As mensagens dele saem por ${name} até você conectar um celular.`,
+  connectAgain: "Conectar de novo",
   waitingCount: (n) => (n === 1 ? "1 na fila" : `${n} na fila`),
 
   pairTitle: "Conecte seu celular",
@@ -171,6 +201,9 @@ const pt: Text = {
   sendingNow: "agora",
   cancelMessage: "Cancelar",
   newPeople: (used, limit) => `${used} de ${limit} pessoas novas hoje`,
+  restrictedNow: "Restrito",
+  restrictedText: (date) =>
+    `O WhatsApp restringiu este número em ${date}. O guard deixa ele desconectado, porque voltar cedo demais piora a situação. Quando o WhatsApp funcionar de novo no celular, conecte por aqui.`,
   restricted: (date) =>
     `O WhatsApp restringiu este número em ${date}. O limite diário voltou ao começo e cresce de novo a partir daí.`,
 
@@ -179,6 +212,17 @@ const pt: Text = {
   send: "Enviar",
   sent: "Enviada.",
   leavesAt: (time) => `Entrou na fila. Sai por volta das ${time}.`,
+  fromNumber: (name) => `Por ${name}`,
+  askedBy: (name) => `A pedido de ${name}`,
+  removedNumber: "um número que você removeu",
+
+  backupTitle: "Número reserva",
+  backupText:
+    "Quando este número fica sem conexão, as mensagens dele saem pelo reserva. Elas seguem a fila e o limite diário do reserva, e quem recebe vê o número reserva.",
+  backupLabel: "Enviar por",
+  backupNone: "Sem reserva",
+  backupEmpty: "Adicione outro número e ele poderá enviar no lugar deste.",
+  backupOut: (name) => `${name} está sem conexão agora, então não consegue enviar no lugar deste número.`,
 
   rulesTitle: "Regras de envio",
   age: "Há quanto tempo este número é usado?",
@@ -226,6 +270,8 @@ const pt: Text = {
   logOutText: "As mensagens param até você conectar um celular de novo.",
   remove: "Remover este número",
   removeText: "Apaga o número do wuzapi, com a conexão, as conversas salvas e o token.",
+  removeBackup: (names) =>
+    `Ele é o reserva de ${names}. O que esses números têm na fila aqui não será enviado.`,
   confirmLogOut: "Desconectar",
   confirmRemove: "Remover",
   keep: "Deixar como está",

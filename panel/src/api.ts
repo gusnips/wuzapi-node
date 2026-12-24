@@ -1,4 +1,4 @@
-import type { MessageView } from "../../src/guard/store.js";
+import type { MessageView, NumberState } from "../../src/guard/store.js";
 import type { NumberSettings } from "../../src/guard/policy.js";
 
 export type { NumberSettings };
@@ -11,6 +11,7 @@ export interface PhoneNumber {
   phone: string | null;
   connected: boolean;
   loggedIn: boolean;
+  state: NumberState | null;
   events: string[];
   settings: NumberSettings;
   recommended: number;
@@ -67,8 +68,11 @@ export const NEEDED_EVENTS = [
   "HistorySync",
   "Connected",
   "Disconnected",
+  "ConnectFailure",
   "PairSuccess",
   "LoggedOut",
   "TemporaryBan",
   "QR",
 ];
+/** Older versions of wuzapi refuse to create a user with this one, but skip it when they connect. */
+export const NEWER_EVENTS = ["AccountReachoutTimelock"];

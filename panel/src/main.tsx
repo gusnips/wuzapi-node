@@ -1,7 +1,7 @@
 import { render } from "preact";
 import type { ComponentChildren, JSX } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { ApiError, call, NEEDED_EVENTS } from "./api.js";
+import { ApiError, call, NEEDED_EVENTS, NEWER_EVENTS } from "./api.js";
 import type { Message, NumberSettings, PhoneNumber, State } from "./api.js";
 import { dateOf, locale, phoneOf, t, timeOf } from "./text.js";
 import "./style.css";
@@ -210,9 +210,32 @@ const Mark = (): JSX.Element => (
 
 // The list
 
-function statusOf(number: PhoneNumber): { look: "go" | "wait" | "off"; words: string } {
-  if (number.connected && number.loggedIn) return { look: "go", words: t.connected };
-  return number.phone ? { look: "wait", words: t.offline } : { look: "off", words: t.notPaired };
+const nameOf = (number: PhoneNumber): string => number.name || number.id;
+
+const works = (number: PhoneNumber): boolean =>
+  number.connected && number.loggedIn && number.state !== "restricted";
+
+function statusOf(number: PhoneNumber): { look: "go" | "wait" | "stop" | "off"; words: string } {
+  if (number.state === "restricted") return { look: "stop", words: t.restrictedNow };
+  if (works(number)) return { look: "go", words: t.connected };
+  if (!number.phone || number.state === "logged_out") return { look: "off", words: t.notPaired };
+  if (number.state === "up" || number.state === "down") return { look: "wait", words: t.offline };
+  return { look: "off", words: t.stopped };
+}
+
+/** Why a linked number can't send, and how it gets better. */
+function troubleOf({ state, restrictedAt }: PhoneNumber): string {
+  switch (state) {
+    case "restricted":
+      return t.restrictedText(dateOf(restrictedAt ?? Date.now()));
+    case "logged_out":
+      return t.loggedOutText;
+    case "up":
+    case "down":
+      return t.offlineText;
+    default:
+      return t.stoppedText;
+  }
 }
 
 function Status({ number }: { number: PhoneNumber }): JSX.Element {
@@ -271,6 +294,20 @@ function AddNumber({ admin, onAdded }: { admin: string; onAdded: (id: string) =>
 
 // Linking a phone
 
+async function connect(number: PhoneNumber): Promise<void> {
+  // Adds what the guard needs to the events an app may already count on.
+  const Subscribe = number.events.includes("All")
+    ? ["All"]
+    : [...new Set([...number.events, ...NEEDED_EVENTS, ...NEWER_EVENTS])];
+  const body = { Subscribe, Immediate: true };
+  try {
+    await call({ token: number.token }, "POST", "/session/connect", body);
+  } catch (error) {
+    // 409: a link is already open, and its code is the one to show.
+    if (!(error instanceof ApiError && error.code === 409)) throw error;
+  }
+}
+
 function Pair({ number, refresh }: { number: PhoneNumber; refresh: () => Promise<void> }): JSX.Element {
   const auth = { token: number.token };
   const [phase, setPhase] = useState<"idle" | "waiting" | "expired" | "stuck">("idle");
@@ -278,29 +315,17 @@ function Pair({ number, refresh }: { number: PhoneNumber; refresh: () => Promise
   const [phone, setPhone] = useState("");
   const [code, setCode] = useState("");
 
-  const connect = async (): Promise<void> => {
-    // Adds what the guard needs to the events an app may already count on.
-    const Subscribe = number.events.includes("All")
-      ? ["All"]
-      : [...new Set([...number.events, ...NEEDED_EVENTS])];
-    try {
-      await call(auth, "POST", "/session/connect", { Subscribe, Immediate: true });
-    } catch (error) {
-      // 409: a link is already open, and its code is the one to show.
-      if (!(error instanceof ApiError && error.code === 409)) throw error;
-    }
-  };
   const readQr = async (): Promise<string> =>
     (await call<{ QRCode: string }>(auth, "GET", "/session/qr")).QRCode;
 
   const showQr = useAction(async () => {
-    await connect();
+    await connect(number);
     setCode("");
     setQr("");
     setPhase("waiting");
   });
   const getCode = useAction(async () => {
-    await connect();
+    await connect(number);
     setPhase("waiting");
     // WhatsApp gives a code only after the first QR code of this link is ready.
     for (let tries = 0; tries < 15; tries++) {
@@ -382,8 +407,22 @@ function Pair({ number, refresh }: { number: PhoneNumber; refresh: () => Promise
 
 // The queue
 
-function Queue({ number, admin, refresh }: { number: PhoneNumber; admin: string; refresh: () => Promise<void> }): JSX.Element {
-  const { minMinutes, maxMinutes, paced } = number.settings;
+/** Which other number a message has to do with: the one that sends it, or the one whose app asked. */
+function Via({ message, id, numbers }: { message: Message; id: string; numbers: PhoneNumber[] }): JSX.Element | null {
+  const { numberId, askedBy } = message;
+  if (numberId === askedBy) return null;
+  const other = numbers.find((number) => number.id === (numberId === id ? askedBy : numberId));
+  const name = other ? nameOf(other) : t.removedNumber;
+  return <small class="via">{numberId === id ? t.askedBy(name) : t.fromNumber(name)}</small>;
+}
+
+/** `sender` is the number itself or its backup, whichever sends right now. */
+function Queue({ number, sender, numbers, admin, refresh }: { number: PhoneNumber; sender: PhoneNumber; numbers: PhoneNumber[]; admin: string; refresh: () => Promise<void> }): JSX.Element {
+  const { minMinutes, maxMinutes, paced } = sender.settings;
+  const waiting = numbers
+    .flatMap((one) => one.waiting)
+    .filter((message) => message.numberId === number.id || message.askedBy === number.id)
+    .sort((a, b) => a.at - b.at);
   const { run, error } = useAction(async (id: number) => {
     await call({ admin }, "POST", `/guard/api/messages/${id}/cancel`);
     await refresh();
@@ -391,16 +430,17 @@ function Queue({ number, admin, refresh }: { number: PhoneNumber; admin: string;
   return (
     <section>
       <h2>{t.queueTitle}</h2>
-      {number.waiting.length === 0 ? (
+      {waiting.length === 0 ? (
         <p class="help">{paced ? t.queueEmpty(minMinutes, maxMinutes) : t.queueOff}</p>
       ) : (
         <ol class="departures">
-          {number.waiting.map((message) => (
+          {waiting.map((message) => (
             <li key={message.id}>
               <time>{message.status === "sending" ? t.sendingNow : timeOf(message.at)}</time>
               <span class="who">{phoneOf(message.recipient)}</span>
               <span class="words" title={message.preview}>
                 {message.preview || message.kind}
+                <Via message={message} id={number.id} numbers={numbers} />
               </span>
               {message.status === "queued" && (
                 <Button look="quiet" onClick={() => void run(message.id)}>
@@ -458,6 +498,63 @@ function SendOne({ number, refresh }: { number: PhoneNumber; refresh: () => Prom
           <span role="status">{result}</span>
         </div>
       </form>
+    </section>
+  );
+}
+
+// The backup
+
+function Backup({ number, numbers, admin, refresh }: { number: PhoneNumber; numbers: PhoneNumber[]; admin: string; refresh: () => Promise<void> }): JSX.Element {
+  const [draft, setDraft] = useState<string | null>();
+  const [saved, setSaved] = useState(false);
+  const { run, busy, error } = useAction(async () => {
+    const path = `/guard/api/numbers/${encodeURIComponent(number.id)}`;
+    await call({ admin }, "PATCH", path, { backup: draft });
+    await refresh();
+    setDraft(undefined);
+    setSaved(true);
+  });
+  const others = numbers.filter((one) => one !== number);
+  const chosen = draft === undefined ? number.settings.backup : draft;
+  const backup = others.find((one) => one.id === chosen);
+  const dirty = chosen !== number.settings.backup;
+  return (
+    <section>
+      <h2>{t.backupTitle}</h2>
+      <p class="help">{others.length ? t.backupText : t.backupEmpty}</p>
+      {others.length > 0 && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void run();
+          }}
+        >
+          <Field label={t.backupLabel}>
+            <select
+              value={chosen ?? ""}
+              onChange={(event) => {
+                setSaved(false);
+                setDraft(event.currentTarget.value || null);
+              }}
+            >
+              <option value="">{t.backupNone}</option>
+              {others.map((one) => (
+                <option key={one.id} value={one.id}>
+                  {nameOf(one)}, {one.phone ? phoneOf(one.phone) : t.notPaired.toLowerCase()}
+                </option>
+              ))}
+            </select>
+          </Field>
+          {backup && !works(backup) && <p class="caution">{t.backupOut(nameOf(backup))}</p>}
+          <Problem>{error}</Problem>
+          <div class="row">
+            <Button type="submit" busy={busy} disabled={!dirty}>
+              {t.save}
+            </Button>
+            <span role="status">{saved && !dirty ? t.saved : ""}</span>
+          </div>
+        </form>
+      )}
     </section>
   );
 }
@@ -593,7 +690,8 @@ function Rules({ number, admin, refresh }: { number: PhoneNumber; admin: string;
   );
 }
 
-function Recent({ messages }: { messages: Message[] }): JSX.Element {
+function Recent({ id, state }: { id: string; state: State }): JSX.Element {
+  const messages = state.recent.filter(({ numberId, askedBy }) => numberId === id || askedBy === id);
   return (
     <section>
       <h2>{t.recentTitle}</h2>
@@ -610,6 +708,7 @@ function Recent({ messages }: { messages: Message[] }): JSX.Element {
                 {message.error && (
                   <small>{message.status === "unknown" ? t.unknownText : message.error}</small>
                 )}
+                <Via message={message} id={id} numbers={state.numbers} />
               </span>
             </li>
           ))}
@@ -649,31 +748,64 @@ function Confirm({ ask, text, yes, work }: { ask: string; text: string; yes: str
 }
 
 function Detail({ number, state, admin, refresh }: { number: PhoneNumber; state: State; admin: string; refresh: () => Promise<void> }): JSX.Element {
+  const { numbers } = state;
   const linked = number.phone !== null;
   const hears = number.events.some((event) => event === "Message" || event === "All");
+  const backup = numbers.find((one) => one.id === number.settings.backup && works(one));
+  const sender = works(number) ? number : (backup ?? number);
+  const lent = sender !== number;
+  const borrowers = numbers.filter((one) => one.settings.backup === number.id).map(nameOf);
+  const removeText = borrowers.length
+    ? `${t.removeText} ${t.removeBackup(borrowers.join(", "))}`
+    : t.removeText;
+  const again = useAction(async () => {
+    await connect(number);
+    // The link takes a second or two to open.
+    await new Promise((done) => setTimeout(done, 2500));
+    await refresh();
+  });
+  // One that is showing a QR code has no link to go back to.
+  const needsPhone =
+    !number.loggedIn && !again.busy && (!linked || number.state === "logged_out" || number.connected);
   return (
     <article>
       <header class="title">
         <a class="back" href="#/">
           {t.back}
         </a>
-        <h1>{number.name || number.id}</h1>
+        <h1>{nameOf(number)}</h1>
         <p>
           <Status number={number} />
           {number.phone && <span class="who">{phoneOf(number.phone)}</span>}
           {linked && <span class="today">{t.newPeople(number.usedToday, number.limit)}</span>}
         </p>
-        {linked && !number.connected && <p class="caution">{t.offlineText}</p>}
-        {number.restrictedAt && Date.now() - number.restrictedAt < 30 * 86_400_000 && (
+        {linked && !works(number) && (
+          <p class="caution">
+            {troubleOf(number)} {lent ? t.throughBackup(nameOf(sender)) : t.nothingLeaves}
+          </p>
+        )}
+        {linked && !number.loggedIn && !needsPhone && (
+          <div class="row">
+            <Button busy={again.busy} onClick={() => void again.run()}>
+              {t.connectAgain}
+            </Button>
+          </div>
+        )}
+        <Problem>{again.error}</Problem>
+        {!linked && lent && <p class="help">{t.borrows(nameOf(sender))}</p>}
+        {works(number) && number.restrictedAt && Date.now() - number.restrictedAt < 30 * 86_400_000 && (
           <p class="caution">{t.restricted(dateOf(number.restrictedAt))}</p>
         )}
         {linked && !hears && <p class="caution">{t.deafNumber}</p>}
       </header>
-      {!number.loggedIn && !(linked && number.connected) && <Pair number={number} refresh={refresh} />}
-      {linked && <Queue number={number} admin={admin} refresh={refresh} />}
-      {number.loggedIn && <SendOne number={number} refresh={refresh} />}
+      {needsPhone && <Pair number={number} refresh={refresh} />}
+      {(linked || lent) && (
+        <Queue number={number} sender={sender} numbers={numbers} admin={admin} refresh={refresh} />
+      )}
+      {works(sender) && <SendOne number={number} refresh={refresh} />}
+      <Backup number={number} numbers={numbers} admin={admin} refresh={refresh} />
       <Rules number={number} admin={admin} refresh={refresh} />
-      {linked && <Recent messages={state.recent.filter((message) => message.numberId === number.id)} />}
+      {(linked || lent) && <Recent id={number.id} state={state} />}
       <section>
         <h2>{t.appsTitle}</h2>
         <p class="help">{t.appsText}</p>
@@ -684,7 +816,7 @@ function Detail({ number, state, admin, refresh }: { number: PhoneNumber; state:
         {number.loggedIn && (
           <Confirm
             ask={t.logOut}
-            text={t.logOutText}
+            text={backup ? t.borrows(nameOf(backup)) : t.logOutText}
             yes={t.confirmLogOut}
             work={async () => {
               await call({ token: number.token }, "POST", "/session/logout");
@@ -694,7 +826,7 @@ function Detail({ number, state, admin, refresh }: { number: PhoneNumber; state:
         )}
         <Confirm
           ask={t.remove}
-          text={t.removeText}
+          text={removeText}
           yes={t.confirmRemove}
           work={async () => {
             await call({ admin }, "DELETE", `/admin/users/${encodeURIComponent(number.id)}/full`);
@@ -777,7 +909,7 @@ function Home({ admin, onSignOut }: { admin: string; onSignOut: () => void }): J
           {state.numbers.map((number) => (
             <li key={number.id}>
               <a href={`#/${encodeURIComponent(number.id)}`} aria-current={number === open ? "page" : undefined}>
-                <strong>{number.name || number.id}</strong>
+                <strong>{nameOf(number)}</strong>
                 <Status number={number} />
                 {number.waiting.length > 0 && (
                   <span class="count">{t.waitingCount(number.waiting.length)}</span>
