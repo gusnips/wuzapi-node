@@ -8,16 +8,41 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, openSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { DEFAULT_SETTINGS, parseSettings } from "./policy.js";
+import { DEFAULT_SETTINGS, isAge, parseSettings } from "./policy.js";
 import type { NumberAge, NumberSettings } from "./policy.js";
 import { parseObject } from "./events.js";
+import { DOWN_REASONS } from "../read-event.js";
+import type { DownReason } from "../read-event.js";
 
 /** `failed` never left. `unknown` may have arrived: wuzapi stopped answering halfway. */
 export type MessageStatus = "queued" | "sending" | "sent" | "failed" | "unknown" | "canceled";
+export const MESSAGE_STATUSES: readonly MessageStatus[] = [
+  "queued",
+  "sending",
+  "sent",
+  "failed",
+  "unknown",
+  "canceled",
+];
+export const isMessageStatus = (value: unknown): value is MessageStatus =>
+  MESSAGE_STATUSES.some((status) => status === value);
+
+/**
+ * How a number's connection stands. The first three can come back by themselves,
+ * the others wait for a person.
+ * - `up`, `down`: it works, or it dropped and the guard is trying to bring it back.
+ * - `restricted`: WhatsApp locked it. Reconnecting now makes that worse.
+ * - `logged_out`: the phone is not linked anymore.
+ * - `stopped`: someone disconnected it on purpose.
+ */
+export type NumberState = "up" | "down" | "restricted" | "logged_out" | "stopped";
+const STATES: readonly NumberState[] = ["up", "down", "restricted", "logged_out", "stopped"];
 
 export interface NumberRow {
   /** The wuzapi user id. */
   id: string;
+  /** Its name in wuzapi. */
+  name: string;
   token: string | null;
   phone: string | null;
   settings: NumberSettings;
@@ -28,11 +53,35 @@ export interface NumberRow {
   turnAt: number;
   freeAt: number;
   lastEventAt: number | null;
+  /** `null` until the guard sees it connected for the first time. */
+  state: NumberState | null;
+  stateAt: number;
+  reason: DownReason | null;
+  /** When the owner last heard that it is out. `null` while there is nothing to hear. */
+  toldAt: number | null;
+  /** Its saved chats were read, so the people in them are not strangers. */
+  met: boolean;
+  /**
+   * Something used it through the guard: its app, the panel, or another number's app through
+   * the backup. Until then it is none of the guard's business, even when events mention it.
+   */
+  used: boolean;
+  /** wuzapi gave up on its session. One that is gone without this was closed by somebody. */
+  dropped: boolean;
+  /** What the owner said about the phone that links next. Today's limit doesn't change with it. */
+  nextAge: NumberAge | null;
+  /** WhatsApp lets it answer, but not write first to people, until then. */
+  lockedUntil: number | null;
 }
+/** A lock that WhatsApp gave no end. It ends when WhatsApp says so. */
+export const NO_END = Number.MAX_SAFE_INTEGER;
 
 export interface MessageRow {
   row: number;
+  /** The number that sends it. */
   numberId: string;
+  /** The app that asked, by its own wuzapi user. Not the same one when a backup sends. */
+  askedBy: string;
   messageId: string;
   person: string;
   recipient: string;
@@ -53,25 +102,22 @@ export interface MessageRow {
 /** What the panel shows of a message. */
 export type MessageView = Pick<
   MessageRow,
-  "numberId" | "recipient" | "preview" | "status" | "error" | "createdAt" | "settledAt"
+  "numberId" | "askedBy" | "recipient" | "preview" | "status" | "error" | "createdAt" | "settledAt"
 > & { id: number; kind: string };
 
 export type NewMessage = Pick<
   MessageRow,
-  "numberId" | "messageId" | "person" | "recipient" | "path" | "preview" | "opened" | "createdAt"
-> & { status: "queued" | "sending"; body: string | null };
+  "numberId" | "askedBy" | "messageId" | "person" | "recipient" | "path" | "preview" | "opened" | "createdAt"
+> & {
+  status: "queued" | "sending";
+  body: string | null;
+  /** A reply or a group message: it never waited, so it is in nobody's line. */
+  straight?: boolean;
+};
 
 type Row = Record<string, unknown>;
 const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
 const int = (value: unknown): number | null => (typeof value === "number" ? value : null);
-const STATUSES: readonly MessageStatus[] = [
-  "queued",
-  "sending",
-  "sent",
-  "failed",
-  "unknown",
-  "canceled",
-];
 
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
@@ -102,8 +148,37 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_status ON messages (status, number_id, id);
 `;
 
+/** Columns the first version didn't have. An older file gets them when it opens. */
+const ADDED_COLUMNS = [
+  ["numbers", "name", "TEXT"],
+  ["numbers", "backup", "TEXT"],
+  ["numbers", "state", "TEXT"],
+  ["numbers", "state_at", "INTEGER"],
+  ["numbers", "reason", "TEXT"],
+  ["numbers", "told_at", "INTEGER"],
+  ["numbers", "met", "INTEGER"],
+  ["numbers", "used", "INTEGER"],
+  ["numbers", "dropped", "INTEGER"],
+  ["numbers", "next_age", "TEXT"],
+  ["numbers", "locked_until", "INTEGER"],
+  ["messages", "asked_by", "TEXT"],
+  ["messages", "straight", "INTEGER"],
+] as const;
+/** Until then a number with a token had its chats read, and every message left from the number that asked. */
+const FILL_COLUMNS = `
+UPDATE numbers SET met = token IS NOT NULL WHERE met IS NULL;
+UPDATE numbers SET used = met WHERE used IS NULL;
+UPDATE messages SET asked_by = number_id WHERE asked_by IS NULL;
+CREATE INDEX IF NOT EXISTS messages_asked ON messages (asked_by, message_id);
+`;
+
+export const SENDER_REMOVED = "The number that would send this was removed";
+export const PHONE_CHANGED = "Another phone was paired on this number";
+export const STOPPED_HALFWAY =
+  "The guard stopped while sending. Check the chat before you send it again.";
+
 const MESSAGE_COLUMNS = `m.id, m.number_id, m.message_id, m.person, m.recipient, m.path, m.preview,
-  m.status, m.opened, m.error, m.created_at, m.settled_at, p.last_in_at, p.opened_on`;
+  m.asked_by, m.status, m.opened, m.error, m.created_at, m.settled_at, p.last_in_at, p.opened_on`;
 const MESSAGES = `SELECT ${MESSAGE_COLUMNS} FROM messages m
   LEFT JOIN people p ON p.number_id = m.number_id AND p.person = m.person`;
 
@@ -111,15 +186,29 @@ function toNumber(row: Row): NumberRow {
   const saved = parseSettings(parseObject(text(row.settings) ?? "") ?? {});
   return {
     id: text(row.id) ?? "",
+    name: text(row.name) ?? "",
     token: text(row.token),
     phone: text(row.phone),
-    settings: { ...DEFAULT_SETTINGS, ...("settings" in saved ? saved.settings : {}) },
+    settings: {
+      ...DEFAULT_SETTINGS,
+      ...("settings" in saved ? saved.settings : {}),
+      backup: text(row.backup),
+    },
     firstSeenAt: int(row.first_seen_at) ?? 0,
     restrictedAt: int(row.restricted_at),
     turnPerson: text(row.turn_person),
     turnAt: int(row.turn_at) ?? 0,
     freeAt: int(row.free_at) ?? 0,
     lastEventAt: int(row.last_event_at),
+    state: STATES.find((state) => state === row.state) ?? null,
+    stateAt: int(row.state_at) ?? 0,
+    reason: DOWN_REASONS.find((reason) => reason === row.reason) ?? null,
+    toldAt: int(row.told_at),
+    met: row.met === 1,
+    used: row.used === 1,
+    dropped: row.dropped === 1,
+    nextAge: isAge(row.next_age) ? row.next_age : null,
+    lockedUntil: int(row.locked_until),
   };
 }
 
@@ -127,12 +216,13 @@ function toMessage(row: Row): MessageRow {
   return {
     row: int(row.id) ?? 0,
     numberId: text(row.number_id) ?? "",
+    askedBy: text(row.asked_by) ?? "",
     messageId: text(row.message_id) ?? "",
     person: text(row.person) ?? "",
     recipient: text(row.recipient) ?? "",
     path: text(row.path) ?? "",
     preview: text(row.preview) ?? "",
-    status: STATUSES.find((status) => status === row.status) ?? "unknown",
+    status: isMessageStatus(row.status) ? row.status : "unknown",
     opened: row.opened === 1,
     openedOn: text(row.opened_on),
     error: text(row.error),
@@ -143,13 +233,33 @@ function toMessage(row: Row): MessageRow {
 }
 
 export class GuardStore {
-  private readonly db: DatabaseSync;
+  readonly db: DatabaseSync;
 
   constructor(path: string) {
     // The file holds number tokens and the text of waiting messages: owner only.
     if (path !== ":memory:") closeSync(openSync(path, "a", 0o600));
     this.db = new DatabaseSync(path);
     this.db.exec(SCHEMA);
+    this.together(() => {
+      for (const [table, column, type] of ADDED_COLUMNS) {
+        const columns = this.db.prepare(`PRAGMA table_info(${table})`).all();
+        if (!columns.some(({ name }) => name === column))
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+      }
+      this.db.exec(FILL_COLUMNS);
+    });
+  }
+
+  /** All of it or none of it. */
+  private together(work: () => void): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      work();
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   close(): void {
@@ -172,6 +282,10 @@ export class GuardStore {
     return row ? toNumber(row) : null;
   }
 
+  numbers(): NumberRow[] {
+    return this.db.prepare("SELECT * FROM numbers").all().map(toNumber);
+  }
+
   /** The number an app's token belongs to, for when wuzapi can't say. */
   numberWith(token: string): NumberRow | null {
     const row = this.db.prepare("SELECT * FROM numbers WHERE token = ?").get(token);
@@ -181,6 +295,7 @@ export class GuardStore {
   createNumber(id: string, age: NumberAge, now: number): NumberRow {
     const row: NumberRow = {
       id,
+      name: "",
       token: null,
       phone: null,
       settings: { ...DEFAULT_SETTINGS, age },
@@ -190,28 +305,52 @@ export class GuardStore {
       turnAt: 0,
       freeAt: 0,
       lastEventAt: null,
+      state: null,
+      stateAt: now,
+      reason: null,
+      toldAt: null,
+      met: false,
+      used: false,
+      dropped: false,
+      nextAge: null,
+      lockedUntil: null,
     };
     this.saveNumber(row);
     return row;
   }
 
   saveNumber(number: NumberRow): void {
+    // The backup has a column of its own: an older guard throws away settings it doesn't know.
+    const { backup, ...settings } = number.settings;
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO numbers (id, token, phone, settings, first_seen_at, restricted_at,
-           turn_person, turn_at, free_at, last_event_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT OR REPLACE INTO numbers (id, name, token, phone, backup, settings, first_seen_at,
+           restricted_at, turn_person, turn_at, free_at, last_event_at, state, state_at, reason,
+           told_at, met, used, dropped, next_age, locked_until)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         number.id,
+        number.name,
         number.token,
         number.phone,
-        JSON.stringify(number.settings),
+        backup,
+        JSON.stringify(settings),
         number.firstSeenAt,
         number.restrictedAt,
         number.turnPerson,
         number.turnAt,
         number.freeAt,
-        number.lastEventAt
+        number.lastEventAt,
+        number.state,
+        number.stateAt,
+        number.reason,
+        number.toldAt,
+        number.met ? 1 : 0,
+        number.used ? 1 : 0,
+        number.dropped ? 1 : 0,
+        number.nextAge,
+        number.lockedUntil
       );
   }
 
@@ -237,14 +376,9 @@ export class GuardStore {
   /** Someone the number already talks to: free, and nothing changes if they are here already. */
   know(numberId: string, people: string[]): void {
     const insert = this.db.prepare("INSERT OR IGNORE INTO people (number_id, person) VALUES (?, ?)");
-    this.db.exec("BEGIN");
-    try {
+    this.together(() => {
       for (const person of people) insert.run(numberId, person);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   /** The first message to a stranger spends one of this day's slots. One that waited spends the day it leaves. */
@@ -326,24 +460,43 @@ export class GuardStore {
       .run(phone, numberId, lid);
   }
 
-  /** The number is gone from wuzapi, so its token, its people and its queue go too. */
-  remove(numberId: string): void {
-    for (const table of ["people", "aliases", "messages"])
+  /**
+   * The number is gone from wuzapi, so its token, its people and its queue go too.
+   * Returns the messages of other apps that waited on it: they fail, and stay for
+   * whoever asked.
+   */
+  remove(numberId: string, now: number): MessageRow[] {
+    const orphans = this.pending(numberId).filter(
+      (message) => message.status === "queued" && message.askedBy !== numberId
+    );
+    for (const message of orphans)
+      this.settle(message, "failed", SENDER_REMOVED, now);
+    // What it asked of a backup gives its slots back before it goes.
+    for (const message of this.askedBy(numberId, "queued"))
+      this.settle(message, "canceled", null, now);
+    this.db.prepare("DELETE FROM messages WHERE asked_by = ?").run(numberId);
+    for (const table of ["people", "aliases"])
       this.db.prepare(`DELETE FROM ${table} WHERE number_id = ?`).run(numberId);
+    this.db.prepare("UPDATE numbers SET backup = NULL WHERE backup = ?").run(numberId);
     this.db.prepare("DELETE FROM numbers WHERE id = ?").run(numberId);
+    return orphans;
   }
 
-  /** Another phone paired on this user: its people are strangers, and nothing waiting is its own. */
-  forget(numberId: string, now: number): void {
+  /**
+   * Another phone paired on this user: its people are strangers, and nothing
+   * waiting is its own. Returns the messages that will not go out.
+   */
+  forget(numberId: string, now: number): MessageRow[] {
+    const waiting = this.pending(numberId).filter((message) => message.status === "queued");
     this.db.prepare("DELETE FROM people WHERE number_id = ?").run(numberId);
     this.db.prepare("DELETE FROM aliases WHERE number_id = ?").run(numberId);
     this.db
       .prepare(
-        `UPDATE messages SET status = 'canceled', body = NULL, settled_at = ?,
-           error = 'Another phone was paired on this number'
+        `UPDATE messages SET status = 'canceled', body = NULL, settled_at = ?, error = ?
          WHERE number_id = ? AND status = 'queued'`
       )
-      .run(now, numberId);
+      .run(now, PHONE_CHANGED, numberId);
+    return waiting;
   }
 
   // Messages
@@ -352,17 +505,18 @@ export class GuardStore {
   addMessage(message: NewMessage): MessageRow {
     this.db
       .prepare(
-        `DELETE FROM messages WHERE number_id = ? AND message_id = ?
+        `DELETE FROM messages WHERE asked_by = ? AND message_id = ?
            AND status IN ('failed', 'canceled')`
       )
-      .run(message.numberId, message.messageId);
+      .run(message.askedBy, message.messageId);
     this.db
       .prepare(
-        `INSERT INTO messages (number_id, message_id, person, recipient, path, preview, body,
-           status, opened, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO messages (number_id, asked_by, message_id, person, recipient, path, preview,
+           body, status, opened, straight, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         message.numberId,
+        message.askedBy,
         message.messageId,
         message.person,
         message.recipient,
@@ -371,11 +525,34 @@ export class GuardStore {
         message.body,
         message.status,
         message.opened ? 1 : 0,
+        message.straight ? 1 : 0,
         message.createdAt
       );
     const saved = this.message(message.numberId, message.messageId);
     if (!saved) throw new Error("The message was not saved");
     return saved;
+  }
+
+  /** Whichever number it left from. A try that never left counts less than one that did. */
+  asked(askedBy: string, messageId: string): MessageRow | null {
+    const row = this.db
+      .prepare(
+        `${MESSAGES} WHERE m.asked_by = ? AND m.message_id = ?
+           ORDER BY m.status IN ('failed', 'canceled'), m.id DESC LIMIT 1`
+      )
+      .get(askedBy, messageId);
+    return row ? toMessage(row) : null;
+  }
+
+  /** What an app asked for in the last days, newest first. */
+  askedBy(askedBy: string, status: MessageStatus | null = null, limit = -1): MessageRow[] {
+    return this.db
+      .prepare(
+        `${MESSAGES} WHERE m.asked_by = ? AND m.status = ifnull(?, m.status)
+           ORDER BY m.id DESC LIMIT ?`
+      )
+      .all(askedBy, status, limit)
+      .map(toMessage);
   }
 
   message(numberId: string, messageId: string): MessageRow | null {
@@ -394,10 +571,11 @@ export class GuardStore {
     return text(this.db.prepare("SELECT body FROM messages WHERE id = ?").get(row)?.body) ?? "";
   }
 
-  /** Everything still on its way for one number, oldest first. */
+  /** Everything in one number's queue, oldest first. What left outside the queue holds nobody back. */
   pending(numberId: string): MessageRow[] {
     return this.db
-      .prepare(`${MESSAGES} WHERE m.status IN ('queued', 'sending') AND m.number_id = ? ORDER BY m.id`)
+      .prepare(`${MESSAGES} WHERE m.status IN ('queued', 'sending') AND m.straight IS NOT 1
+           AND m.number_id = ? ORDER BY m.id`)
       .all(numberId)
       .map(toMessage);
   }
@@ -452,15 +630,22 @@ export class GuardStore {
     if ((status === "failed" && !refused) || status === "canceled") this.giveBack(message);
   }
 
-  /** After a crash: what was on its way may have arrived, so it is never sent again. */
-  recover(now: number): void {
+  /**
+   * After a crash: what was on its way may have arrived, so it is never sent again.
+   * Returns the ones that had waited, because nobody is there to read their answer.
+   */
+  recover(now: number): MessageRow[] {
+    const waited = this.db
+      .prepare(`${MESSAGES} WHERE m.status = 'sending' AND m.body IS NOT NULL ORDER BY m.id`)
+      .all()
+      .map(toMessage);
     this.db
       .prepare(
         `UPDATE messages SET status = 'unknown', body = NULL, preview = '', settled_at = ?,
-           error = 'The guard stopped while sending. Check the chat before you send it again.'
-         WHERE status = 'sending'`
+           error = ? WHERE status = 'sending'`
       )
-      .run(now);
+      .run(now, STOPPED_HALFWAY);
+    return waited;
   }
 
   prune(before: number): void {

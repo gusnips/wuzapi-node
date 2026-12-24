@@ -9,6 +9,7 @@ import { NewsletterModule } from "./modules/newsletter.js";
 import { StatusModule } from "./modules/status.js";
 import { CallModule } from "./modules/call.js";
 import { SystemModule } from "./modules/system.js";
+import { GuardModule } from "./modules/guard.js";
 
 export class WuzapiClient {
   public readonly admin: AdminModule;
@@ -21,6 +22,8 @@ export class WuzapiClient {
   public readonly status: StatusModule;
   public readonly call: CallModule;
   public readonly system: SystemModule;
+  /** The guard's own routes. They only answer when `apiUrl` is the guard, not WuzAPI itself. */
+  public readonly guard: GuardModule;
 
   // Legacy aliases for convenience
   public readonly users: UserModule;
@@ -38,6 +41,7 @@ export class WuzapiClient {
     this.status = new StatusModule(config);
     this.call = new CallModule(config);
     this.system = new SystemModule(config);
+    this.guard = new GuardModule(config);
 
     // Legacy aliases
     this.users = this.user;

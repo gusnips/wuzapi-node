@@ -10,7 +10,9 @@
 import assert from "assert";
 import { createServer } from "http";
 import type { AddressInfo } from "net";
+import { inspect } from "node:util";
 import { BaseClient, WuzapiError } from "./src/client.js";
+import { guardRefusal } from "./src/modules/guard.js";
 import type { RequestOptions } from "./src/types/common.js";
 import { isValidWebhookPayload } from "./src/types/webhook.js";
 
@@ -146,6 +148,24 @@ await check("an event as WuzAPI posts it is a valid payload", async () => {
   const event = { type: "Message", event: {}, userID: "u1", instanceName: "Support" };
   assert.strictEqual(isValidWebhookPayload(event), true);
   assert.strictEqual(isValidWebhookPayload({ type: "Message" }), false);
+});
+
+await check("no answer says whether the call can have worked", async () => {
+  const silent = createServer((req) => void (req.url === "/probe" && hangUp && req.socket.destroy()));
+  let hangUp = false;
+  await new Promise<void>((done) => silent.listen(0, "127.0.0.1", done));
+  const url = `http://127.0.0.1:${(silent.address() as AddressInfo).port}`;
+  const patient = new ProbeClient({ apiUrl: url, token: "secret-token", timeout: 100 });
+  const caught = (): Promise<unknown> => patient.probe().catch((error: unknown) => error);
+
+  const late = await caught();
+  assert.deepStrictEqual(guardRefusal(late), { Code: "may_have_arrived" });
+  assert.ok(!inspect(late, { depth: 9 }).includes("secret-token"), "the error shows the token");
+  hangUp = true;
+  assert.deepStrictEqual(guardRefusal(await caught()), { Code: "may_have_arrived" });
+  silent.closeAllConnections();
+  await new Promise((done) => silent.close(done));
+  assert.deepStrictEqual(guardRefusal(await caught()), { Code: "unavailable" });
 });
 
 server.close();

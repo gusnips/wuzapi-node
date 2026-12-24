@@ -189,6 +189,9 @@ nav li a[aria-current] {
 .status.wait {
   color: var(--wait);
 }
+.status.stop {
+  color: var(--stop);
+}
 .status.off {
   color: var(--soft);
 }
@@ -288,6 +291,9 @@ article footer > .quiet:first-child {
   white-space: normal;
   overflow-wrap: anywhere;
 }
+.departures .via {
+  color: var(--soft);
+}
 .words.failed {
   color: var(--stop);
 }
@@ -326,6 +332,7 @@ legend {
   font-size: 0.875rem;
 }
 input:not([type="radio"], [type="checkbox"]),
+select,
 textarea {
   font: inherit;
   color: inherit;

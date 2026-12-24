@@ -20,20 +20,20 @@ bun install
 bun run lint          # oxlint src panel/src
 bun run lint:fix
 bun run typecheck     # tsc --noEmit — the primary correctness gate
-bun run test          # the three check_*.ts scripts, one after the other
+bun run test          # the four check_*.ts scripts, one after the other
 bun run build         # client + guard, then the panel, then the declarations
 bun run panel         # the panel with hot reload
 node check_endpoints.js   # diff openapi-spec.yml against implemented routes
 bun run release:patch     # bun pm version patch && bun publish
 ```
 
-**There is no test framework, and none should be added.** `typecheck` + `lint` carry most of the weight. `bun run test` runs three dependency-free scripts that use `node:assert` against a throwaway `node:http` server: `check_response_handling.ts` for `BaseClient`, `check_pairing.ts` for `Pairing` and `check_guard.ts` for the guard — follow that shape for any new check. `lint`, `typecheck`, and `test` all run on `prepublishOnly`.
+**There is no test framework, and none should be added.** `typecheck` + `lint` carry most of the weight. `bun run test` runs seven dependency-free scripts that use `node:assert` against a throwaway `node:http` server: `check_response_handling.ts` for `BaseClient`, `check_pairing.ts` for `Pairing`, `check_guard.ts` for the guard, `check_codes.ts`, `check_events.ts` and `check_mcp.ts` for its modules, and `check_together.ts` for all of them wired in — follow that shape for any new check. `lint`, `typecheck`, and `test` all run on `prepublishOnly`.
 
 ## Architecture
 
 ### Client composition
 
-`WuzapiClient` (`src/wuzapi-client.ts`) is a facade that instantiates ten modules, each a subclass of `BaseClient`, each given the same `WuzapiConfig`. Modules are independent — **each one creates its own axios instance**, so there is no shared connection pool or interceptor state. Adding cross-cutting behavior (retries, rate limiting) belongs in `BaseClient`, never in a module.
+`WuzapiClient` (`src/wuzapi-client.ts`) is a facade that instantiates eleven modules, each a subclass of `BaseClient`, each given the same `WuzapiConfig`. Modules are independent — **each one creates its own axios instance**, so there is no shared connection pool or interceptor state. Adding cross-cutting behavior (retries, rate limiting) belongs in `BaseClient`, never in a module.
 
 ```
 WuzapiClient
@@ -46,7 +46,8 @@ WuzapiClient
 ├── newsletter  → /newsletter/*
 ├── status      → /status/*
 ├── call        → /call/*
-└── system      → /health
+├── system      → /health
+└── guard       → /guard/*      (the guard's routes; a plain WuzAPI answers 404)
 ```
 
 `users` and `message` are legacy aliases for `user` and `chat` — kept intentionally; do not remove without a major version bump.
@@ -84,7 +85,17 @@ Note `package.json` maps both `import` and `require` to the same CJS `dist/index
 | `src/guard/policy.ts` | The rules as pure functions: reply window, daily ramp, gap, phone forms |
 | `src/guard/events.ts` | Reads WuzAPI's webhooks: who wrote, LID and phone pairs, restrictions |
 | `src/guard/store.ts` | The SQLite file (`node:sqlite`): numbers, people, aliases, messages |
-| `src/guard/index.ts` | The proxy, the queue and the panel's routes |
+| `src/guard/index.ts` | The proxy, the queue, the backup, the reconnects and the panel's routes. `createGuard` adds the modules below with `guard.use()` |
+| `src/guard/host.ts` | What a module gets from the guard (`GuardHost`) and what the guard calls on it (`GuardAddon`) |
+| `src/guard/outcome.ts` | Did the message leave? Reads what WuzAPI answered to a send |
+| `src/guard/codes.ts`, `supabase.ts` | Login codes, and Supabase's Send SMS hook. `codes.ts` also has the refusals every module shares |
+| `src/guard/webhooks.ts`, `post.ts` | Signed events for the app: the line of each number, the retries, and which addresses are allowed |
+| `src/guard/media.ts` | The file of a message by its id. Keeps the keys for 30 days, never the file |
+| `src/read-event.ts` | WuzAPI's events in one small shape. No `node:` import: the package root exports it |
+| `src/verify-webhook.ts` | Checks the guard's signature, with Web Crypto only |
+| `src/guard/mcp.ts` | The MCP server at `/guard/mcp`: the protocol, the argument check and the hourly cap |
+| `src/guard/mcp-tools.ts` | What an agent can do. The descriptions are what it reads, so they are the documentation |
+| `src/guard/mcp-chats.ts` | Reads WuzAPI's saved messages, and joins the addresses of one person into one chat |
 | `src/cli.ts` | `npx wuzapi` |
 | `panel/` | The panel (Preact, English and Portuguese), built into `dist/panel` |
 
@@ -95,7 +106,10 @@ What must stay true:
 - **The guard never decides from a guess.** If WuzAPI doesn't answer, a known number keeps its rules and an unknown token gets a 502.
 - **One person, one key.** `personKey` joins the forms of one phone and `aliases` joins a LID to its phone. Compare people by that key, never by the address the app wrote.
 - **Text is kept only while a message waits.** `settle` clears it.
-- Every other route passes through untouched, answers included.
+- Every other route passes through untouched, answers included. Two exceptions: `/user/check` can go through the backup, and `chat_jid=index` answers only the caller's own chats.
+- **The guard only looks after numbers that something uses.** Listing the users, in the panel or anywhere else, never reconnects one: its owner may have turned it off.
+- **An app can read its own number's webhook address**, key included. `eventsPathOf` makes a key that is good for one number, and `eventsPath` is only for WuzAPI's global webhook.
+- **A module goes through `guard.fetch`**, the same door as an app. It never writes core's tables, and it deletes its own rows in `forget`.
 
 ## Working in this codebase
 

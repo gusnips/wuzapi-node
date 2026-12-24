@@ -1,13 +1,16 @@
 /**
  * What the guard reads in wuzapi's events: who wrote, which phone hides behind
- * a LID, and whether WhatsApp restricted the number. It keeps no text and no names.
+ * a LID, and how the number's connection is doing. It keeps no text and nobody's name.
  */
-import { personKey } from "./policy.js";
+import { personKey, phoneIn } from "./policy.js";
+import type { DownReason } from "../read-event.js";
 
 export type Json = Record<string, unknown>;
 
 export interface GuardEvent {
   userId: string;
+  /** The name of the wuzapi user. */
+  userName: string;
   type: string;
   /** People who wrote to the number, and when. */
   heard: { person: string; at: number }[];
@@ -17,8 +20,16 @@ export interface GuardEvent {
   aliases: { lid: string; phone: string }[];
   /** The phone that just paired. */
   paired?: string;
-  /** WhatsApp locked or banned the number, for now or for good. */
-  restricted: boolean;
+  /** What happened to the connection. `restricted` is WhatsApp locking the number, for now or for good. */
+  connection?: "up" | "lost" | "logged_out" | "restricted";
+  reason?: DownReason;
+  /** wuzapi tried to connect the number a few times, and dropped its session. */
+  gaveUp?: true;
+  /**
+   * WhatsApp stopped the number from writing first to people, or lets it again. It stays
+   * connected, and may still answer. `until` is null when WhatsApp gives no end.
+   */
+  reachout?: { locked: boolean; until: number | null };
 }
 
 const isObject = (value: unknown): value is Json =>
@@ -65,19 +76,26 @@ function carriesContent(message: Json): boolean {
 export function parseEvent(contentType: string, raw: string, now: number): GuardEvent | null {
   let envelope: Json | null;
   let userId: string;
+  let userName: string;
   if (contentType.includes("json")) {
     envelope = parseObject(raw);
     userId = text(envelope?.userID);
+    userName = text(envelope?.instanceName);
   } else {
     const form = new URLSearchParams(raw);
     envelope = parseObject(form.get("jsonData") ?? "");
     userId = form.get("userID") ?? "";
+    userName = form.get("instanceName") ?? "";
   }
   const type = text(envelope?.type);
   if (!envelope || !type || !userId) return null;
 
   const event = object(envelope.event);
-  const read: GuardEvent = { userId, type, heard: [], known: [], aliases: [], restricted: false };
+  const read: GuardEvent = { userId, userName, type, heard: [], known: [], aliases: [] };
+  const restricted = (reason: DownReason): void => {
+    read.connection = "restricted";
+    read.reason = reason;
+  };
   const alias = (who: { lid?: string; phone?: string }): void => {
     if (who.lid && who.phone) read.aliases.push({ lid: who.lid, phone: who.phone });
   };
@@ -121,17 +139,42 @@ export function parseEvent(contentType: string, raw: string, now: number): Guard
       break;
     }
     case "PairSuccess": {
-      const phone = personKey(text(event.ID));
+      const phone = phoneIn(text(event.ID));
       if (phone) read.paired = phone;
+      read.connection = "up";
       break;
     }
+    case "Connected":
+      read.connection = "up";
+      break;
+    case "ConnectFailure":
+      // whatsmeow has an event with this name too, and then the session stays. Only wuzapi counts.
+      if (envelope.attempts !== undefined) read.gaveUp = true;
+      read.connection = "lost";
+      break;
+    case "Disconnected":
+    case "StreamReplaced":
+      read.connection = "lost";
+      break;
     // 403 is a locked account and 406 a banned one. 401 is an ordinary logout.
     case "LoggedOut":
-      read.restricted = event.Reason === 403 || event.Reason === 406;
+      if (event.Reason === 403) restricted("locked");
+      else if (event.Reason === 406) restricted("banned");
+      else {
+        read.connection = "logged_out";
+        read.reason = "unlinked";
+      }
       break;
     case "TemporaryBan":
-      read.restricted = true;
+      restricted("temporary_ban");
       break;
+    // The same event says when it ends, and then whatsmeow leaves `is_active` out instead of
+    // writing false. The time is in seconds, as text.
+    case "AccountReachoutTimelock": {
+      const locked = event.is_active === true || event.IsActive === true;
+      read.reachout = { locked, until: Number(event.time_enforcement_ends) * 1000 || null };
+      break;
+    }
   }
   return read;
 }

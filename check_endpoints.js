@@ -23,7 +23,7 @@ for (const line of lines) {
 }
 
 const implEndpoints = [];
-const methodRegex = /this\.(get|post|put|delete)(?:<[^>]+>)?\(\s*["'`]?([^"'`?,)]+)["'`]?/g;
+const methodRegex = /this\.(get|post|put|patch|delete|send)(?:<[^>]+>)?\(\s*["'`]?([^"'`?,)]+)["'`]?/g;
 
 function scanDir(dir) {
   const files = fs.readdirSync(dir);
@@ -40,7 +40,9 @@ function scanDir(dir) {
         route = route.replace(/\$\{.*?\}/g, '{id}');
         // some routes might start with backtick and have query strings
         route = route.split('?')[0].replace(/^`/, '').replace(/`$/, '');
-        implEndpoints.push(`${match[1].toUpperCase()} ${route}`);
+        // ChatModule's `send` is a POST.
+        const method = match[1] === 'send' ? 'post' : match[1];
+        implEndpoints.push(`${method.toUpperCase()} ${route}`);
       }
     }
   }

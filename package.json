@@ -1,6 +1,6 @@
 {
   "name": "wuzapi",
-  "version": "1.15.1",
+  "version": "1.16.0",
   "packageManager": "bun@1.4.4",
   "description": "TypeScript client for the WuzAPI WhatsApp API, and a guard that spaces out your messages so WhatsApp is less likely to block your number",
   "main": "./dist/index.js",
@@ -38,7 +38,7 @@
     "release:minor": "bun pm version minor && bun publish",
     "release:major": "bun pm version major && bun publish",
     "release": "bun publish",
-    "test": "bun check_response_handling.ts && bun check_pairing.ts && bun check_guard.ts",
+    "test": "bun check_response_handling.ts && bun check_pairing.ts && bun check_guard.ts && bun check_codes.ts && bun check_events.ts && bun check_mcp.ts && bun check_together.ts",
     "panel": "vite -c vite.panel.config.ts"
   },
   "keywords": [

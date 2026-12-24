@@ -1,15 +1,20 @@
 /**
  * Runnable check for linking a phone: a fake wuzapi that behaves like the real one around a
- * session, and a clock the test moves by hand.
+ * session, with or without a guard in front, and a clock the test moves by hand. It ends with how
+ * the client reads the guard's answers.
  * Run with: bun check_pairing.ts
  */
 import assert from "node:assert";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Pairing, PairingError, WuzapiClient } from "./src/index.js";
+import { guardRefusal, Pairing, PairingError, WuzapiClient, WuzapiError } from "./src/index.js";
 
 /** One number in wuzapi. `session` is the socket, `phone` is set once someone scans. */
 const number = {
+  /** What a guard in front of wuzapi says about the number. Null when there is no guard. */
+  guard: null as Record<string, unknown> | null,
+  /** Answers 500 to the status, as a server in trouble does. */
+  broken: false,
   session: "closed" as "closed" | "open" | "closing",
   phone: "",
   qr: "",
@@ -18,19 +23,43 @@ const number = {
   bodies: [] as unknown[],
 };
 const reset = (): void => {
-  Object.assign(number, { session: "closed", phone: "", qr: "", refuseCode: 0, calls: [], bodies: [] });
+  Object.assign(number, {
+    guard: null,
+    broken: false,
+    session: "closed",
+    phone: "",
+    qr: "",
+    refuseCode: 0,
+    calls: [],
+    bodies: [],
+  });
 };
 const count = (path: string): number => number.calls.filter((call) => call === path).length;
 
 const server = createServer(async (req, res) => {
   const raw = Buffer.concat(await req.toArray()).toString();
   const path = req.url ?? "";
-  number.calls.push(path);
+  number.calls.push(req.method === "PATCH" ? `PATCH ${path}` : path);
   if (raw) number.bodies.push(JSON.parse(raw));
   const reply = (code: number, data: unknown): void => {
     res.writeHead(code, { "content-type": "application/json" });
     res.end(JSON.stringify(code < 400 ? { code, data, success: true } : { code, error: data, success: false }));
   };
+  if (path === "/guard/number" && number.guard) {
+    if (req.method === "PATCH") Object.assign(number.guard, JSON.parse(raw));
+    return number.broken ? reply(502, "The guard can't reach wuzapi") : reply(200, number.guard);
+  }
+  if (path === "/chat/send/text") {
+    const Details = number.guard ? "Queued" : "Sent";
+    return reply(200, { Details, Id: "M1", Timestamp: 1_767_225_600 });
+  }
+  if (path === "/guard/codes" && number.guard) {
+    const data = { Code: "code_just_sent", RetryAfter: 40 };
+    res.writeHead(409, { "content-type": "application/json", "retry-after": "40" });
+    return void res.end(JSON.stringify({ code: 409, error: "Wait.", data, success: false }));
+  }
+  // wuzapi serves files on every address it doesn't know.
+  if (path.startsWith("/guard/")) return void res.writeHead(404).end("404 page not found\n");
   const open = number.session === "open";
   if (path === "/session/status")
     return reply(200, {
@@ -43,6 +72,8 @@ const server = createServer(async (req, res) => {
     if (number.session === "closing")
       return reply(409, "session is active; disconnect and wait for shutdown first");
     number.session = "open";
+    // The guard takes a connection on purpose as the end of a restriction.
+    if (number.guard?.Status === "restricted") number.guard.Status = "disconnected";
     return reply(200, { details: "Connected!" });
   }
   if (path === "/session/disconnect") return reply(200, { Details: "Disconnected" });
@@ -175,10 +206,113 @@ async function main(): Promise<void> {
     number: { status: "connected", phone: "5511900000000" },
   });
   assert.deepEqual(await asked({ action: "unlink" }), { number: { status: "none", phone: null } });
-  assert.deepEqual(await asked({ action: "unlink" }), { problem: "unavailable" });
   await assert.rejects(asked({ action: "drop" }), TypeError);
   await assert.rejects(asked(null), TypeError);
   ok("answers a pairing screen, and a refusal comes back as a reason");
+
+  const linkedTo = "5511900000000";
+  pairing = start();
+  Object.assign(number, { qr: "data:x" });
+  assert.deepEqual(await asked({ action: "unlink" }), { number: { status: "none", phone: null } });
+  pass(3);
+  assert.deepEqual(await asked({ action: "pair" }), {
+    pairing: { state: "pairing", qrCode: "data:x", secondsLeft: 157 },
+  });
+  assert.equal(count("/session/connect"), 1);
+  ok("a number whose phone already removed the link can take another phone");
+
+  pairing = start();
+  number.phone = linkedTo;
+  assert.deepEqual(await asked({ action: "unlink" }), { number: { status: "none", phone: null } });
+  assert.equal(count("/session/logout"), 2);
+  assert.equal(number.phone, "");
+  pairing = start();
+  const slow = setInterval(() => pass(6), 500);
+  assert.deepEqual(await asked({ action: "unlink" }), { problem: "unavailable" });
+  clearInterval(slow);
+  ok("a stopped session is opened to log the phone out, and one that can't be is not called unlinked");
+
+  /** The guard's side of the number, before anybody pairs. */
+  const guarded = (Status: string, Phone: string | null = null): void => {
+    pairing = start();
+    number.guard = { Status, Phone, Backup: null };
+  };
+  guarded("restricted", linkedTo);
+  const stopped = { number: { status: "restricted", phone: linkedTo } };
+  assert.deepEqual(await asked({ action: "status" }), stopped);
+  assert.deepEqual(await asked({ action: "pair" }), { problem: "restricted" });
+  assert.deepEqual(await asked({ action: "pair", recovered: "yes" }), { problem: "restricted" });
+  assert.equal(count("/session/connect"), 0);
+  const opened = { pairing: { state: "pairing", secondsLeft: 160 } };
+  assert.deepEqual(await asked({ action: "pair", recovered: true }), opened);
+  Object.assign(number, { session: "closed", guard: { Status: "restricted", Phone: linkedTo } });
+  pass(20);
+  assert.deepEqual(await asked({ action: "pair", recovered: true }), { problem: "restricted" });
+  assert.equal(count("/session/connect"), 1);
+  assert.deepEqual(await asked({ action: "pair", recovered: true }), opened);
+  ok("a restricted number links again only after its owner says it works, each time");
+
+  guarded("restricted", linkedTo);
+  Object.assign(number, { session: "open", phone: linkedTo });
+  assert.deepEqual(await asked({ action: "status" }), {
+    number: { status: "connected", phone: linkedTo },
+  });
+  Object.assign(number, { session: "closed" });
+  Object.assign(number.guard ?? {}, { RestrictedUntil: 1_767_225_600 });
+  assert.deepEqual(await asked({ action: "status" }), {
+    number: { status: "disconnected", phone: linkedTo },
+  });
+  assert.deepEqual(await asked({ action: "pair" }), opened);
+  ok("a number that only may not write first is still linked, and needs no check");
+
+  guarded("restricted", linkedTo);
+  assert.deepEqual(await asked({ action: "pair", age: "weeks" }), opened);
+  assert.equal(number.guard?.Age, "weeks");
+  ok("another phone can take the place of a restricted one");
+
+  guarded("none");
+  await asked({ action: "pair", age: "established" });
+  number.qr = "data:x";
+  await asked({ action: "pair", age: "established" });
+  assert.equal(number.guard?.Age, "established");
+  assert.equal(count("PATCH /guard/number"), 1);
+  await asked({ action: "pair", age: "new" });
+  assert.equal(number.guard?.Age, "new");
+  await asked({ action: "pair", age: "ancient" });
+  await asked({ action: "pair" });
+  assert.equal(count("PATCH /guard/number"), 2);
+  ok("the guard hears the phone's age once, before the scan");
+
+  guarded("none");
+  Object.assign(number.guard ?? {}, { CanSend: true, Backup: { Phone: "5511955555555", Status: "connected" } });
+  assert.deepEqual(await asked({ action: "status" }), { number: { status: "none", phone: null } });
+  assert.deepEqual(await asked({ action: "pair", age: "new" }), opened);
+  Object.assign(number, { phone: linkedTo });
+  assert.deepEqual(await asked({ action: "pair", age: "new" }), {
+    pairing: { state: "connected", phone: linkedTo },
+  });
+  number.guard = { Status: "connected", Phone: linkedTo };
+  assert.deepEqual(await asked({ action: "status" }), {
+    number: { status: "connected", phone: linkedTo },
+  });
+  number.broken = true;
+  assert.deepEqual(await asked({ action: "status" }), { problem: "unavailable" });
+  ok("a number that only has a backup reads as none, and linking its own phone is all it takes");
+
+  pairing = start();
+  assert.deepEqual(await asked({ action: "pair", age: "new", recovered: true }), opened);
+  assert.deepEqual(await asked({ action: "status" }), { number: { status: "none", phone: null } });
+  ok("without a guard the same screen works, and nobody asks about restrictions");
+
+  const hello = { Phone: "5511911111111", Body: "Hi" };
+  assert.equal((await client.chat.sendText(hello)).queued, false);
+  number.guard = {};
+  assert.equal((await client.chat.sendText(hello)).queued, true);
+  const refusal = await client.guard.sendCode({ Phone: "5511911111111" }).catch((error) => error);
+  assert(refusal instanceof WuzapiError);
+  assert.deepEqual(guardRefusal(refusal), { Code: "code_just_sent", RetryAfter: 40 });
+  assert.equal(guardRefusal(new WuzapiError(0, "Network error")), null);
+  ok("a send says whether it waits, and a refusal says why and for how long");
 
   console.log("\nAll pairing checks passed");
 }

@@ -14,6 +14,18 @@ export const REPLY_WINDOW_MS = DAY_MS;
 /** Messages to one person this close together are one turn: a text and its photo go out together. */
 export const TURN_MS = 120_000;
 
+/** whatsmeow brings most dropped connections back by itself in seconds, so this long is not news yet. */
+export const GRACE_MS = 5 * 60_000;
+/** After this long, asking again won't help. A person has to look at the phone. */
+export const GIVE_UP_MS = DAY_MS;
+const RETRY_WINDOW_MS = 15 * 60_000;
+
+/** The pause before the next try at a lost connection, by how long ago the first one was. */
+export function retryMs(sinceFirstTry: number): number {
+  if (sinceFirstTry >= RETRY_WINDOW_MS) return 15 * 60_000;
+  return Math.min(Math.max(sinceFirstTry, 30_000), 3 * 60_000);
+}
+
 /** How long the number was in use before the guard met it. WhatsApp doesn't tell, so the owner does. */
 export type NumberAge = "new" | "weeks" | "established";
 
@@ -37,6 +49,11 @@ export interface NumberSettings {
   maxMinutes: number;
   /** Show "typing..." before a message that waited. */
   typing: boolean;
+  /**
+   * The wuzapi user that sends for this one while it has no connection, under its
+   * own queue and limit. A backup's own backup is never used.
+   */
+  backup: string | null;
 }
 
 export const DEFAULT_SETTINGS: NumberSettings = {
@@ -46,6 +63,7 @@ export const DEFAULT_SETTINGS: NumberSettings = {
   minMinutes: 15,
   maxMinutes: 25,
   typing: true,
+  backup: null,
 };
 
 /**
@@ -117,6 +135,12 @@ export function phoneForms(address: string): string[] {
   return [...new Set([dialed, key, longer])];
 }
 
+/** The phone in an address, as WhatsApp files it. `null` for a LID, which hides it. */
+export function phoneIn(address: string): string | null {
+  if (address.endsWith("@lid")) return null;
+  return address.split(/[.:@]/)[0]!.replace(/\D/g, "") || null;
+}
+
 /** The day a first message counts against, in the server's own time zone. */
 export function localDay(now: number): string {
   const date = new Date(now);
@@ -130,6 +154,24 @@ export function msToMidnight(now: number): number {
   return date.getTime() - now;
 }
 
+export const isProxy = (address: string): boolean =>
+  /^(http|socks5):\/\//.test(address) && URL.canParse(address);
+
+/**
+ * The proxy with a session of its own in the user name, which is how residential
+ * proxies hold one address per customer. Two numbers never share an address, so a
+ * block on one says nothing about the other. A proxy without a user name stays as it is.
+ */
+export function proxyWithSession(proxy: string, session: string): string {
+  const { protocol, username, password, host } = new URL(proxy);
+  if (!username) return proxy;
+  const user = username.replace(/-session-[A-Za-z0-9]+$/, "");
+  return `${protocol}//${user}-session-${session}:${password}@${host}`;
+}
+
+export const isAge = (value: unknown): value is NumberAge =>
+  typeof value === "string" && Object.hasOwn(DECLARED_DAYS, value);
+
 /** Checks settings that came from outside. Returns the clean ones, or what is wrong with them. */
 export function parseSettings(
   input: Record<string, unknown>
@@ -141,7 +183,7 @@ export function parseSettings(
   for (const [name, value] of Object.entries(input)) {
     switch (name) {
       case "age":
-        if (value !== "new" && value !== "weeks" && value !== "established")
+        if (!isAge(value))
           return { error: 'age must be "new", "weeks" or "established"' };
         settings.age = value;
         break;
@@ -160,6 +202,11 @@ export function parseSettings(
       case "typing":
         if (typeof value !== "boolean") return { error: `${name} must be true or false` };
         settings[name] = value;
+        break;
+      case "backup":
+        if (value !== null && (typeof value !== "string" || !value))
+          return { error: "backup must be the id of another wuzapi user, or null" };
+        settings.backup = value;
         break;
       default:
         return { error: `Unknown setting: ${name}` };

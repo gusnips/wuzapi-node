@@ -1,4 +1,4 @@
-import type { MessageView } from "../../src/guard/store.js";
+import type { MessageView, NumberState } from "../../src/guard/store.js";
 import type { NumberSettings } from "../../src/guard/policy.js";
 
 export type { NumberSettings };
@@ -11,6 +11,11 @@ export interface PhoneNumber {
   phone: string | null;
   connected: boolean;
   loggedIn: boolean;
+  state: NumberState | null;
+  /** WhatsApp lets it answer, but not write first to people. */
+  repliesOnly: boolean;
+  /** When that ends. Null when WhatsApp didn't say. */
+  lockedUntil: number | null;
   events: string[];
   settings: NumberSettings;
   recommended: number;
@@ -67,8 +72,19 @@ export const NEEDED_EVENTS = [
   "HistorySync",
   "Connected",
   "Disconnected",
+  "ConnectFailure",
   "PairSuccess",
   "LoggedOut",
   "TemporaryBan",
   "QR",
+];
+/**
+ * Asked for only when a number connects. There wuzapi skips the names it doesn't know, but
+ * it refuses to create a user with one. The last three are for the webhooks of the apps.
+ */
+export const CONNECT_EVENTS = [
+  "AccountReachoutTimelock",
+  "ReadReceipt",
+  "StreamReplaced",
+  "OfflineSyncCompleted",
 ];

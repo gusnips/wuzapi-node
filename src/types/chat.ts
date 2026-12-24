@@ -3,9 +3,19 @@ import { SimpleContextInfo } from "./common.js";
 // Chat endpoints types
 
 export interface SendMessageResponse {
+  /** `"Sent"`, or `"Queued"` when the guard in front of WuzAPI is holding it. */
   Details: string;
   Id: string;
+  /**
+   * Unix time in seconds: when it was sent, or about when it should leave if it is `queued`. The
+   * server sends a number, so read it with `Number(...)`.
+   */
   Timestamp: string;
+  /**
+   * True when the message has not left yet: the guard sends it later, so don't send it again.
+   * `client.guard.message(Id)` says what became of it. Always false without a guard.
+   */
+  queued: boolean;
 }
 
 /**

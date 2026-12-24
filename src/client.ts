@@ -23,8 +23,8 @@ export class WuzapiError extends Error {
   public code: number;
   public details?: unknown;
 
-  constructor(code: number, message: string, details?: unknown) {
-    super(message);
+  constructor(code: number, message: string, details?: unknown, options?: ErrorOptions) {
+    super(message, options);
     this.name = "WuzapiError";
     this.code = code;
     this.details = details;
@@ -48,6 +48,7 @@ export class BaseClient {
     this.axios = axios.create({
       baseURL: config.apiUrl,
       headers: this.defaultHeaders,
+      timeout: config.timeout,
     });
 
     // Add response interceptor for error handling
@@ -64,7 +65,9 @@ export class BaseClient {
           );
         } else if (error.request) {
           // Request was made but no response received
-          throw new WuzapiError(0, "Network error: No response from server");
+          // Only the reason goes along: axios's own error holds the token and the message.
+          const cause = Object.assign(new Error(error.message), { code: error.code });
+          throw new WuzapiError(0, "Network error: No response from server", undefined, { cause });
         } else {
           // Something else happened
           throw new WuzapiError(0, error.message);
@@ -100,7 +103,7 @@ export class BaseClient {
   }
 
   protected async request<T>(
-    method: "GET" | "POST" | "DELETE" | "PUT",
+    method: "GET" | "POST" | "DELETE" | "PUT" | "PATCH",
     endpoint: string,
     data?: unknown,
     options?: RequestOptions,
@@ -159,6 +162,14 @@ export class BaseClient {
     options?: RequestOptions,
   ): Promise<T> {
     return this.request<T>("PUT", endpoint, data, options);
+  }
+
+  protected async patch<T>(
+    endpoint: string,
+    data?: unknown,
+    options?: RequestOptions,
+  ): Promise<T> {
+    return this.request<T>("PATCH", endpoint, data, options);
   }
 
   protected async delete<T>(
