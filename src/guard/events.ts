@@ -23,6 +23,8 @@ export interface GuardEvent {
   /** What happened to the connection. `restricted` is WhatsApp locking the number, for now or for good. */
   connection?: "up" | "lost" | "logged_out" | "restricted";
   reason?: DownReason;
+  /** wuzapi tried to connect the number a few times, and dropped its session. */
+  gaveUp?: true;
   /**
    * WhatsApp stopped the number from writing first to people, or lets it again. It stays
    * connected, and may still answer. `until` is null when WhatsApp gives no end.
@@ -145,8 +147,12 @@ export function parseEvent(contentType: string, raw: string, now: number): Guard
     case "Connected":
       read.connection = "up";
       break;
-    case "Disconnected":
     case "ConnectFailure":
+      // whatsmeow has an event with this name too, and then the session stays. Only wuzapi counts.
+      if (envelope.attempts !== undefined) read.gaveUp = true;
+      read.connection = "lost";
+      break;
+    case "Disconnected":
     case "StreamReplaced":
       read.connection = "lost";
       break;

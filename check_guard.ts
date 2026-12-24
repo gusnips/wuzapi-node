@@ -46,6 +46,8 @@ interface User {
   session: "held" | "gone" | "linking";
   /** Where `/session/connect` leads. */
   opens: "online" | "linking" | "nowhere";
+  /** Where wuzapi posts its events. */
+  webhook: string;
 }
 
 /** A wuzapi that says yes, records everything, and can be told to misbehave. Its first user is the shop. */
@@ -58,6 +60,7 @@ const gateway = {
   jid: "5511900000000:7@s.whatsapp.net",
   session: "held" as User["session"],
   opens: "online" as User["opens"],
+  webhook: "",
   others: [] as User[],
   chats: [] as string[],
   /** Whom WhatsApp knows, by the digits asked, and the LIDs wuzapi has learned. */
@@ -101,9 +104,9 @@ async function respond(req: IncomingMessage, res: ServerResponse): Promise<void>
     );
   };
   const users: User[] = [gateway, ...gateway.others];
-  const about = ({ id, name, token, jid, online, session }: User): object => {
+  const about = ({ id, name, token, jid, online, session, webhook }: User): object => {
     const connected = online || session === "linking";
-    return { id, name, token, jid, connected, loggedIn: online, events: "Message,Connected" };
+    return { id, name, token, jid, webhook, connected, loggedIn: online, events: "Message,Connected" };
   };
   if (path.startsWith("/admin/")) {
     if (req.headers.authorization !== "admin") return reply(401, "unauthorized");
@@ -200,9 +203,9 @@ const send = (Phone: string, Body = "Hi", Id?: string): ReturnType<typeof client
 const call = (path: string, init?: RequestInit): Promise<Response> =>
   guard.fetch(new Request(`http://guard${path}`, init));
 
-async function event(type: string, payload: unknown = {}, userID = "u1"): Promise<void> {
+async function event(type: string, payload: unknown = {}, userID = "u1", beside = {}): Promise<void> {
   const form = new URLSearchParams({
-    jsonData: JSON.stringify({ type, event: payload }),
+    jsonData: JSON.stringify({ type, event: payload, ...beside }),
     userID,
     instanceName: "Shop",
   });
@@ -248,6 +251,9 @@ function listening(extra: object = {}): NumberNotice[] {
   guard = createGuard({ ...options, ...extra, onNumber: (notice): void => void told.push(notice) });
   return told;
 }
+/** What wuzapi posts when it could not connect a number and drops its session. Nothing else drops one unasked. */
+const gaveUp = (userID = "u1"): Promise<void> =>
+  event("ConnectFailure", "ConnectFailure", userID, { attempts: 3, error: "dial tcp: timeout" });
 /** WhatsApp stops a number from writing first. `ends` is in milliseconds. */
 const lock = (ends: number | null, userID = "u1"): Promise<void> =>
   event(
@@ -282,6 +288,7 @@ const user = (id: string, extra: Partial<User> = {}): User => {
     online: false,
     session: "gone",
     opens: "online",
+    webhook: "",
     ...extra,
   };
   gateway.others.push(one);
@@ -324,6 +331,7 @@ async function check(name: string, test: () => Promise<void> | void): Promise<vo
     jid: "5511900000000:7@s.whatsapp.net",
     session: "held",
     opens: "online",
+    webhook: "",
     others: [],
     chats: [],
     registered: {},
@@ -1311,7 +1319,7 @@ await check("a dropped number comes back by itself, and a short drop is not news
 
   // wuzapi gave up and dropped the session.
   Object.assign(gateway, { online: false, session: "gone" });
-  await event("Disconnected");
+  await gaveUp();
   await run(2 * MINUTE);
   assert.equal(gateway.count("/session/connect"), 1);
   assert.deepEqual(gateway.calls.find(({ path }) => path === "/session/connect")?.body, {
@@ -1336,7 +1344,7 @@ await check("the owner hears once when a number stays down, once a day after tha
   await run(MINUTE);
   const dropped = now;
   Object.assign(gateway, { online: false, session: "gone", opens: "nowhere" });
-  await event("Disconnected");
+  await gaveUp();
   await run(4 * MINUTE + 50_000);
   assert.deepEqual(told, []);
   await run(20_000);
@@ -1356,9 +1364,9 @@ await check("the owner hears once when a number stays down, once a day after tha
   await run(HOUR + 5 * MINUTE, 30_000);
   assert.deepEqual(notices(told), ["down u1 connection_lost", "down u1 connection_lost"]);
 
-  const gaveUp = gateway.count("/session/connect");
+  const lastTry = gateway.count("/session/connect");
   await run(5 * HOUR, MINUTE);
-  assert.equal(gateway.count("/session/connect"), gaveUp, "a day of trying is enough");
+  assert.equal(gateway.count("/session/connect"), lastTry, "a day of trying is enough");
   // Somebody fixed it by hand, in wuzapi itself.
   gateway.online = true;
   await run(16 * MINUTE);
@@ -1381,6 +1389,8 @@ await check("the first look finds what happened while the guard was off", async 
     await guard.tick();
     await run(20_000);
     assert.equal(gateway.count("/session/qr"), 0, "wuzapi may be starting too");
+    // wuzapi repeats an event that got no answer.
+    await gaveUp();
     await run(2 * MINUTE);
     assert.equal(gateway.online, true);
     assert.deepEqual(told, []);
@@ -1466,6 +1476,7 @@ await check("a logout nobody announced is found, and the linking code it opened 
   await send("5511911111111");
   await run(MINUTE);
   Object.assign(gateway, { online: false, session: "gone", opens: "linking" });
+  await gaveUp();
   await run(5 * MINUTE);
   assert.deepEqual(notices(told), ["logged_out u1 session_ended"]);
   assert.equal(gateway.count("/session/connect"), 1);
@@ -1601,7 +1612,7 @@ await check("a drop during a lock comes back as restricted, not as fine", async 
   await run(MINUTE);
   await lock(now + DAY);
   Object.assign(gateway, { online: false, session: "gone", opens: "nowhere" });
-  await event("Disconnected");
+  await gaveUp();
   await run(6 * MINUTE);
   gateway.opens = "online";
   await run(10 * MINUTE);
@@ -1613,15 +1624,21 @@ await check("a drop during a lock comes back as restricted, not as fine", async 
   ]);
 });
 
-await check("a number the guard only heard of is left alone", async () => {
+await check("opening the panel reconnects nobody, whatever happens to the numbers in it", async () => {
   const told = listening();
-  const other = user("u2", { jid: "5511966660000:1@s.whatsapp.net", online: true });
+  const other = user("u2", {
+    jid: "5511966660000:1@s.whatsapp.net",
+    online: true,
+    webhook: "https://another-guard.test/guard/events?key=x",
+  });
   assert.equal((await ask("/guard/api/state", admin)).status, 200);
-  await run(3 * MINUTE);
-  // A webhook for the whole server brings the events of every user.
-  await event("Connected", {}, "u2");
+  await run(4 * MINUTE);
   Object.assign(other, { online: false, session: "gone" });
+  await run(9 * MINUTE);
+  await ask("/guard/api/state", admin);
+  // A webhook for the whole server brings the events of every user.
   await event("Disconnected", {}, "u2");
+  await gaveUp("u2");
   await run(HOUR, 30_000);
   await event("LoggedOut", { Reason: 401 }, "u2");
   await event("TemporaryBan", { Code: 101 }, "u2");
@@ -1630,14 +1647,51 @@ await check("a number the guard only heard of is left alone", async () => {
   assert.deepEqual(told, []);
   for (const path of ["/session/connect", "/session/disconnect", "/session/status"])
     assert.equal(gateway.count(path), 0, path);
+});
 
-  // Chosen as a backup, others count on it.
-  other.online = true;
-  await patch("u1", { backup: "u2" });
+await check("the guard looks after what comes through it, and only once it saw it connected", async () => {
+  const connects = (one: User): number =>
+    gateway.calls.filter(({ path, headers }) => path === "/session/connect" && headers.token === one.token).length;
+  const linked = (id: string, extra: Partial<User> = {}): User =>
+    user(id, { jid: `551196666000${id.slice(1)}:1@s.whatsapp.net`, online: true, ...extra });
+  const reads = linked("u2");
+  const posts = linked("u3", { webhook: `http://guard${guard.eventsPath}` });
+  const chosen = linked("u4");
+  const backup = linked("u5");
+  const never = linked("u6", { online: false });
+  await ask("/user/info", { token: reads.token }, "POST", { Phone: ["5511911111111"] });
+  await ask("/guard/api/state", admin);
+  await patch("u4", { paced: false });
+  await patch("u1", { backup: "u5" });
+  await ask("/user/info", { token: never.token }, "POST", { Phone: ["5511911111111"] });
   await run(2 * MINUTE);
-  Object.assign(other, { online: false, session: "gone" });
-  await run(5 * MINUTE);
-  assert.equal(other.online, true);
+  for (const one of [reads, posts, chosen, backup, never]) {
+    Object.assign(one, { online: false, session: "gone" });
+    await gaveUp(one.id);
+  }
+  await run(3 * MINUTE);
+  assert.deepEqual([reads, posts, chosen, backup, never].map(connects), [1, 1, 1, 1, 0]);
+});
+
+await check("a session its owner closed in wuzapi itself is never opened again", async () => {
+  const told = listening();
+  const backup = user("u3", { jid: "5511955550000:1@s.whatsapp.net", online: true });
+  await patch("u1", { backup: "u3" });
+  await send("5511911111111");
+  await run(2 * MINUTE);
+  // whatsmeow's event with the same name is about one try, and proves nothing.
+  await event("ConnectFailure", { Reason: 503 });
+  // wuzapi posts nothing about it, and the guard was not asked.
+  Object.assign(backup, { online: false, session: "gone" });
+  Object.assign(gateway, { online: false, session: "gone" });
+  await run(3 * DAY, MINUTE);
+  assert.equal(gateway.count("/session/connect"), 0);
+  // Whoever counts on them hears it once, not every day.
+  assert.deepEqual(notices(told).sort(), ["down u1 connection_lost", "down u3 connection_lost"]);
+  assert.equal((await ask("/guard/number", { token: "t1" })).data.Status, "disconnected");
+  backup.online = true;
+  await run(2 * MINUTE);
+  assert.deepEqual(notices(told).slice(2), ["up u3 connection_lost"]);
 });
 
 await check("the pause between two tries grows, then settles", () => {
