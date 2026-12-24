@@ -253,6 +253,19 @@ async function main(): Promise<void> {
   ok("a restricted number links again only after its owner says it works, each time");
 
   guarded("restricted", linkedTo);
+  Object.assign(number, { session: "open", phone: linkedTo });
+  assert.deepEqual(await asked({ action: "status" }), {
+    number: { status: "connected", phone: linkedTo },
+  });
+  Object.assign(number, { session: "closed" });
+  Object.assign(number.guard ?? {}, { RestrictedUntil: 1_767_225_600 });
+  assert.deepEqual(await asked({ action: "status" }), {
+    number: { status: "disconnected", phone: linkedTo },
+  });
+  assert.deepEqual(await asked({ action: "pair" }), opened);
+  ok("a number that only may not write first is still linked, and needs no check");
+
+  guarded("restricted", linkedTo);
   assert.deepEqual(await asked({ action: "pair", age: "weeks" }), opened);
   assert.equal(number.guard?.Age, "weeks");
   ok("another phone can take the place of a restricted one");

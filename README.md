@@ -127,7 +127,7 @@ app.post("/admin/whatsapp", requireAdmin, async (req, res) => res.json(await pai
 With the [guard](#-guard-space-out-your-messages) in front, the screen does two more things:
 
 - It asks how long the phone has used WhatsApp, and the guard sets the daily limit by the answer.
-- It shows when WhatsApp restricted the number. `Pairing` links that number again only after its owner says that WhatsApp works on the phone. In your own code, that is `pairing.read({ recovered: true })`.
+- It shows when WhatsApp stopped the number. `Pairing` links that number again only after its owner says that WhatsApp works on the phone. In your own code, that is `pairing.read({ recovered: true })`.
 
 Without the guard, the screen still asks about the phone, and the answer changes nothing. `askAge={false}` hides the question.
 
