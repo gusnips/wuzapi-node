@@ -2,6 +2,7 @@
 /** `npx wuzapi http://localhost:8080`: the guard and its panel, in one process. */
 import { createServer } from "node:http";
 import { parseArgs } from "node:util";
+import { isProxy } from "./guard/policy.js";
 
 const HELP = `Usage: npx wuzapi <wuzapi address> [options]
 
@@ -16,6 +17,10 @@ Options (or environment variables):
   --db <file>       Where the queue is kept. Default ./wuzapi-guard.db (GUARD_DB)
   --events-to <url> Where WUZAPI_GLOBAL_WEBHOOK pointed before, if you used it.
                     Every event still gets there. (GUARD_EVENTS_TO)
+  --proxy <url>     The proxy for numbers you add from now on, for example
+                    http://user:password@host:port. Each number gets a session
+                    of its own: the guard adds -session-<id> to the user. It
+                    holds a password, so prefer the variable. (GUARD_PROXY)
   --help            Show this text.
 
 The wuzapi address can also come from WUZAPI_URL.`;
@@ -34,6 +39,7 @@ async function main(): Promise<void> {
       host: { type: "string", default: env.HOST ?? "127.0.0.1" },
       db: { type: "string", default: env.GUARD_DB ?? "wuzapi-guard.db" },
       "events-to": { type: "string", default: env.GUARD_EVENTS_TO ?? "" },
+      proxy: { type: "string", default: env.GUARD_PROXY ?? "" },
       help: { type: "boolean", default: false },
     },
   });
@@ -45,6 +51,10 @@ async function main(): Promise<void> {
   const eventsTo = values["events-to"];
   if (eventsTo && !/^https?:\/\//.test(eventsTo))
     fail(`"${eventsTo}" is not an address. It starts with http:// or https://`);
+  const { proxy } = values;
+  // Without the value: it holds a password.
+  if (proxy && !isProxy(proxy))
+    fail("The proxy is not an address. It starts with http:// or socks5://");
   const port = Number(values.port);
   if (!Number.isInteger(port) || port < 0 || port > 65535) fail(`"${values.port}" is not a port.`);
 
@@ -54,7 +64,12 @@ async function main(): Promise<void> {
     console.error(`The guard needs Node 22.13 or newer. This is ${process.version}.`);
     return process.exit(1);
   });
-  const guard = createGuard({ url, db: values.db, ...(eventsTo && { eventsTo }) }).start();
+  const guard = createGuard({
+    url,
+    db: values.db,
+    ...(eventsTo && { eventsTo }),
+    ...(proxy && { proxy }),
+  }).start();
 
   const server = createServer((incoming, outgoing) => {
     const serve = async (): Promise<void> => {
