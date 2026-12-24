@@ -4,6 +4,7 @@
  */
 import { list, object, text } from "./events.js";
 import { phoneForms } from "./policy.js";
+import { APP_EVENTS } from "../read-event.js";
 import type { Json } from "./events.js";
 import type { Chats } from "./mcp-chats.js";
 
@@ -674,9 +675,9 @@ const setWebhook: Tool = {
       description:
         "Which events to send, e.g. message.received. All of them when left out, even if it had " +
         "fewer before.",
-      items: { type: "string", minLength: 1 },
+      items: { type: "string", enum: [...APP_EVENTS] },
       minItems: 1,
-      maxItems: 50,
+      maxItems: APP_EVENTS.length,
     },
     rotateSecret: {
       type: "boolean",

@@ -1,5 +1,6 @@
 // The guard's own routes. They exist only behind the guard (`npx wuzapi`), not in WuzAPI itself.
 import type { NumberAge } from "../guard/policy.js";
+import type { AppEventType } from "../read-event.js";
 import type { DownloadMediaResponse } from "./chat.js";
 
 export type { NumberAge };
@@ -107,7 +108,7 @@ export interface CheckCodeResponse {
 export interface GuardWebhook {
   Url: string;
   /** The events it gets, such as `message.received`. */
-  Events: string[];
+  Events: AppEventType[];
   /**
    * False once 10 events in a row could not be delivered. The guard then stops keeping events for
    * your app, until you save the webhook again.
@@ -124,7 +125,7 @@ export interface GuardWebhook {
 export interface SetGuardWebhookRequest {
   Url: string;
   /** Left out, it gets every event, even if it had fewer before. */
-  Events?: string[];
+  Events?: AppEventType[];
   /** Makes a new secret. The answer has it. */
   RotateSecret?: boolean;
 }
