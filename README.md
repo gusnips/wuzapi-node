@@ -1227,8 +1227,8 @@ const hook = await client.guard.setSupabaseHook({ Template: "{code} is your code
 await client.guard.getSupabaseHook(); // null when there is none
 await client.guard.deleteSupabaseHook();
 
-// The file of a message, as base64
-const { Base64, MimeType } = await client.guard.media("message-id");
+// The file of a message, as a data: URI
+const { Data, Mimetype, FileName } = await client.guard.media("message-id");
 ```
 
 </details>

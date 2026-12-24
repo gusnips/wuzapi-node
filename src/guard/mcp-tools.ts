@@ -633,8 +633,8 @@ const getWebhook: Tool = {
   title: "Get the webhook endpoint",
   description:
     "The address this number's events are sent to, which events it gets, and how the deliveries are " +
-    "going. `enabled` is false when the address failed for so long that the guard stopped trying: " +
-    "fix it, then call set_webhook to start again. `webhook` is null when there is none.",
+    "going. `enabled` is false once 10 events in a row could not be delivered: new events are lost " +
+    "until the address is fixed and set_webhook is called again. `webhook` is null when there is none.",
   annotations: READS,
   input: {},
   run: async (door) => {
@@ -671,7 +671,9 @@ const setWebhook: Tool = {
     },
     events: {
       type: "array",
-      description: "Which events to send, e.g. message.received. All of them when left out.",
+      description:
+        "Which events to send, e.g. message.received. All of them when left out, even if it had " +
+        "fewer before.",
       items: { type: "string", minLength: 1 },
       minItems: 1,
       maxItems: 50,

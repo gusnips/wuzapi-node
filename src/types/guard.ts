@@ -1,5 +1,6 @@
 // The guard's own routes. They exist only behind the guard (`npx wuzapi`), not in WuzAPI itself.
 import type { NumberAge } from "../guard/policy.js";
+import type { DownloadMediaResponse } from "./chat.js";
 
 export type { NumberAge };
 
@@ -107,7 +108,10 @@ export interface GuardWebhook {
   Url: string;
   /** The events it gets, such as `message.received`. */
   Events: string[];
-  /** False once your app failed for so long that the guard stopped trying. Saving it starts again. */
+  /**
+   * False once 10 events in a row could not be delivered. The guard then stops keeping events for
+   * your app, until you save the webhook again.
+   */
   Enabled: boolean;
   /** How many events wait to be delivered. */
   Waiting: number;
@@ -119,7 +123,7 @@ export interface GuardWebhook {
 
 export interface SetGuardWebhookRequest {
   Url: string;
-  /** Left out, it gets every event. */
+  /** Left out, it gets every event, even if it had fewer before. */
   Events?: string[];
   /** Makes a new secret. The answer has it. */
   RotateSecret?: boolean;
@@ -160,14 +164,9 @@ export interface SetGuardSupabaseHookResponse extends GuardSupabaseHook {
   Secret?: string;
 }
 
-export interface GuardMedia {
-  /** The id of the message the file came in. */
-  Id: string;
-  MimeType: string;
-  FileName: string | null;
-  /** The size of the file. */
-  Bytes: number;
-  Base64: string;
+/** The file comes in `Data`, as a `data:` URI. */
+export interface GuardMedia extends DownloadMediaResponse {
+  FileName?: string;
 }
 
 /**
@@ -182,8 +181,7 @@ export interface GuardMedia {
  * - `not_sent`: the message didn't leave.
  * - `unavailable`: the number is offline, or WuzAPI didn't answer.
  * - `may_have_arrived`: nobody knows whether the message left, so look before you send it again.
- * - `bad_address`: the guard may not send events to that URL.
- * - `offline`: the number is offline, so the file can't be fetched now.
+ * - `not_fetched`: WuzAPI didn't hand over the file. Try again in a minute.
  * - `too_large`: the file is over 16 MB.
  * - `gone`: WhatsApp no longer has the file.
  */
@@ -199,8 +197,7 @@ export type GuardRefusalCode =
   | "not_sent"
   | "unavailable"
   | "may_have_arrived"
-  | "bad_address"
-  | "offline"
+  | "not_fetched"
   | "too_large"
   | "gone";
 
