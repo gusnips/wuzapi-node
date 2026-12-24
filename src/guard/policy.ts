@@ -154,6 +154,21 @@ export function msToMidnight(now: number): number {
   return date.getTime() - now;
 }
 
+export const isProxy = (address: string): boolean =>
+  /^(http|socks5):\/\//.test(address) && URL.canParse(address);
+
+/**
+ * The proxy with a session of its own in the user name, which is how residential
+ * proxies hold one address per customer. Two numbers never share an address, so a
+ * block on one says nothing about the other. A proxy without a user name stays as it is.
+ */
+export function proxyWithSession(proxy: string, session: string): string {
+  const { protocol, username, password, host } = new URL(proxy);
+  if (!username) return proxy;
+  const user = username.replace(/-session-[A-Za-z0-9]+$/, "");
+  return `${protocol}//${user}-session-${session}:${password}@${host}`;
+}
+
 /** Checks settings that came from outside. Returns the clean ones, or what is wrong with them. */
 export function parseSettings(
   input: Record<string, unknown>

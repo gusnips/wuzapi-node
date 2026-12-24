@@ -28,12 +28,14 @@ import {
   gapMs,
   GIVE_UP_MS,
   GRACE_MS,
+  isProxy,
   localDay,
   msToMidnight,
   parseSettings,
   personKey,
   phoneForms,
   phoneIn,
+  proxyWithSession,
   recommendedPerDay,
   REPLY_WINDOW_MS,
   retryMs,
@@ -63,6 +65,11 @@ export interface GuardOptions {
   db?: string;
   /** Where `WUZAPI_GLOBAL_WEBHOOK` pointed before the guard. Every event still gets there, unchanged. */
   eventsTo?: string;
+  /**
+   * The proxy for new numbers, for example `http://user:password@host:port`. Each number
+   * created through the guard gets it with a `-session-` of its own in the user name.
+   */
+  proxy?: string;
   /** Called when a number stops working, once a day while it is out, and when it is back. */
   onNumber?: (notice: NumberNotice) => void | Promise<void>;
   /** Called with one line when something needs a look. Default: `console.warn`. */
@@ -328,6 +335,12 @@ const wordsOf = (body: Json): string =>
 /** The format WhatsApp's own web client uses. */
 const newMessageId = (): string => `3EB0${randomBytes(9).toString("hex").toUpperCase()}`;
 
+const newProxySession = (): string =>
+  randomBytes(16)
+    .toString("base64")
+    .replace(/[^A-Za-z0-9]/g, "")
+    .slice(0, 6);
+
 const sameSecret = (a: string, b: string): boolean =>
   timingSafeEqual(createHash("sha256").update(a).digest(), createHash("sha256").update(b).digest());
 
@@ -392,6 +405,7 @@ export class Guard {
 
   private readonly url: string;
   private readonly eventsTo: string | undefined;
+  private readonly proxy: string | undefined;
   private readonly onNumber: GuardOptions["onNumber"];
   private readonly store: GuardStore;
   private readonly log: (line: string) => void;
@@ -421,6 +435,10 @@ export class Guard {
   constructor(options: GuardOptions) {
     this.url = options.url.replace(/\/+$/, "");
     this.eventsTo = options.eventsTo;
+    // Without the value: it holds a password.
+    if (options.proxy && !isProxy(options.proxy))
+      throw new Error("The proxy is not an address like http://user:password@host:port");
+    this.proxy = options.proxy;
     this.onNumber = options.onNumber;
     this.log = options.log ?? console.warn;
     this.now = options.now ?? Date.now;
@@ -501,6 +519,7 @@ export class Guard {
         return await this.send(request, url);
       }
       if (method === "POST" && path === "/user/check") return await this.check(request, url);
+      if (method === "POST" && path === "/admin/users") return await this.addUser(request, url);
       if (path === "/chat/history" && url.searchParams.getAll("chat_jid").includes("index"))
         return await this.chats(request, url);
       const response = await this.forward(request, url, request.body);
@@ -760,6 +779,19 @@ export class Guard {
     if (!response.ok) return response;
     const everyone = object(parseObject(await response.text())?.data);
     return answer(200, { [id]: list(everyone[id]) });
+  }
+
+  /** A new number gets a session of its own on the proxy, unless it came with a proxy. */
+  private async addUser(request: Request, url: URL): Promise<Response> {
+    const raw = await request.text();
+    const body = this.proxy ? parseObject(raw) : null;
+    const name = body && fieldName(body, "proxyConfig");
+    if (!this.proxy || !body || !name || field(object(body[name]), "proxyURL"))
+      return this.forward(request, url, raw);
+    const proxyURL = proxyWithSession(this.proxy, newProxySession());
+    // Events stay on the local network. wuzapi would send them out through the proxy and back.
+    const proxied = { ...body, [name]: { enabled: true, proxyURL, webhookUseProxy: false } };
+    return this.forward(request, url, JSON.stringify(proxied));
   }
 
   private removed(id: string): void {

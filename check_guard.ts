@@ -17,6 +17,7 @@ import {
   gapMs,
   personKey,
   phoneForms,
+  proxyWithSession,
   recommendedPerDay,
   retryMs,
   typingMs,
@@ -1415,6 +1416,35 @@ await check("another spelling of a send route is still a send", async () => {
   // wuzapi reads this one as a route it doesn't have, so it must arrive as it came.
   await ask("/chat/%2573end/text", { token: "t1" }, "POST", { Phone: "5511922222222", Body: "Hi" });
   assert.equal(gateway.calls.at(-1)?.path, "/chat/%2573end/text");
+});
+
+// The proxy for new numbers
+
+await check("each new number gets a session of its own on the proxy", async () => {
+  const proxy = "http://customer-7-session-old:s3cret@proxy.example:9000";
+  guard.close();
+  guard = createGuard({ ...options, proxy });
+  const add = async (extra: object = {}): Promise<Record<string, unknown> | undefined> => {
+    await ask("/admin/users", admin, "POST", { name: "New", token: "t9", ...extra });
+    return gateway.calls.at(-1)?.body;
+  };
+  const urls: string[] = [];
+  for (const extra of [{}, { proxyConfig: { enabled: false, proxyURL: "" } }]) {
+    const body = await add(extra);
+    const config = body?.proxyConfig as { enabled: boolean; proxyURL: string; webhookUseProxy: boolean };
+    assert.deepEqual([body?.name, config.enabled, config.webhookUseProxy], ["New", true, false]);
+    assert.match(config.proxyURL, /^http:\/\/customer-7-session-[A-Za-z0-9]{6}:s3cret@proxy\.example:9000$/);
+    urls.push(config.proxyURL);
+  }
+  assert.notEqual(urls[0], urls[1]);
+  const own = { ProxyConfig: { enabled: true, ProxyURL: "socks5://mine:1080" } };
+  assert.deepEqual(await add(own), { name: "New", token: "t9", ...own });
+  assert.equal(proxyWithSession("http://proxy.example:9000", "abc"), "http://proxy.example:9000");
+  assert.ok(!logs.some((line) => line.includes("s3cret")));
+  assert.throws(
+    () => createGuard({ ...options, proxy: "customer:s3cret@proxy.example" }),
+    (error: Error) => !error.message.includes("s3cret")
+  );
 });
 
 // What the modules beside the guard get
