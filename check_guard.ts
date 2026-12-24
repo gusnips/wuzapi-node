@@ -10,9 +10,17 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createGuard } from "./src/guard/index.js";
-import type { Guard } from "./src/guard/index.js";
-import { gapMs, personKey, phoneForms, recommendedPerDay, typingMs } from "./src/guard/policy.js";
+import type { Guard, GuardOptions, MessageOutcome, NumberNotice } from "./src/guard/index.js";
+import {
+  gapMs,
+  personKey,
+  phoneForms,
+  recommendedPerDay,
+  retryMs,
+  typingMs,
+} from "./src/guard/policy.js";
 import { WuzapiClient, WuzapiError } from "./src/index.js";
 
 const MINUTE = 60_000;
@@ -27,11 +35,29 @@ interface Call {
   body: Record<string, unknown>;
 }
 
-/** A wuzapi that says yes, records everything, and can be told to misbehave. */
+interface User {
+  id: string;
+  name: string;
+  token: string;
+  jid: string;
+  online: boolean;
+  /** What wuzapi holds while the user is not online. */
+  session: "held" | "gone" | "linking";
+  /** Where `/session/connect` leads. */
+  opens: "online" | "linking" | "nowhere";
+}
+
+/** A wuzapi that says yes, records everything, and can be told to misbehave. Its first user is the shop. */
 const gateway = {
   calls: [] as Call[],
+  id: "u1",
+  name: "Shop",
+  token: "t1",
   online: true,
   jid: "5511900000000:7@s.whatsapp.net",
+  session: "held" as User["session"],
+  opens: "online" as User["opens"],
+  others: [] as User[],
   chats: [] as string[],
   /** Whom WhatsApp knows, by the digits asked, and the LIDs wuzapi has learned. */
   registered: {} as Record<string, string>,
@@ -47,6 +73,13 @@ const gateway = {
   to(): unknown[] {
     return this.sends().map((call) => call.body.Phone);
   },
+  /** Whose number each message left from. */
+  from(): unknown[] {
+    return this.sends().map((call) => call.headers.token);
+  },
+  count(path: string): number {
+    return this.calls.filter((call) => call.path === path).length;
+  },
 };
 
 async function respond(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -56,6 +89,8 @@ async function respond(req: IncomingMessage, res: ServerResponse): Promise<void>
   const body =
     !raw || isMultipart ? {} : (JSON.parse(raw) as Record<string, unknown>);
   gateway.calls.push({ method: req.method ?? "", path: url.pathname, headers: req.headers, body });
+  // Like Go's router, which matches the decoded path.
+  const path = decodeURIComponent(url.pathname);
   const reply = (code: number, data: unknown): void => {
     res.writeHead(code, { "content-type": "application/json", "x-from": "wuzapi" });
     res.end(
@@ -64,19 +99,23 @@ async function respond(req: IncomingMessage, res: ServerResponse): Promise<void>
       )
     );
   };
-  if (url.pathname.startsWith("/admin/")) {
+  const users: User[] = [gateway, ...gateway.others];
+  const about = ({ id, name, token, jid, online, session }: User): object => {
+    const connected = online || session === "linking";
+    return { id, name, token, jid, connected, loggedIn: online, events: "Message,Connected" };
+  };
+  if (path.startsWith("/admin/")) {
     if (req.headers.authorization !== "admin") return reply(401, "unauthorized");
-    return reply(200, [
-      { id: "u1", name: "Shop", token: "t1", jid: gateway.jid, connected: true, loggedIn: true, events: "Message" },
-    ]);
+    return reply(200, users.map(about));
   }
-  if (req.headers.token !== "t1") return reply(401, "unauthorized");
+  const user = users.find((one) => one.token === (req.headers.token ?? url.searchParams.get("token")));
+  if (!user) return reply(401, "unauthorized");
   if (gateway.mute) return void res.destroy();
-  if (url.pathname.startsWith("/user/lid/")) {
-    const jid = url.pathname.slice("/user/lid/".length);
+  if (path.startsWith("/user/lid/")) {
+    const jid = path.slice("/user/lid/".length);
     return gateway.lids[jid] ? reply(200, { jid, lid: gateway.lids[jid] }) : reply(404, "LID not found for this number");
   }
-  if (url.pathname === "/user/check")
+  if (path === "/user/check")
     return reply(200, {
       Users: (body.Phone as string[]).map((Query) => ({
         Query,
@@ -84,14 +123,27 @@ async function respond(req: IncomingMessage, res: ServerResponse): Promise<void>
         JID: gateway.registered[Query] ?? `${Query}@s.whatsapp.net`,
       })),
     });
-  if (url.pathname === "/session/status")
-    return reply(200, { id: "u1", jid: gateway.jid, connected: gateway.online, loggedIn: gateway.online });
-  if (url.pathname === "/chat/history")
+  if (path === "/session/status") return reply(200, about(user));
+  if (path === "/session/qr") {
+    if (user.session === "linking") return reply(200, { QRCode: "data:image/png;base64,x" });
+    return reply(500, user.session === "gone" ? "no session" : "not connected");
+  }
+  if (path === "/session/connect") {
+    user.online = user.opens === "online";
+    if (user.opens === "linking") user.session = "linking";
+    return reply(200, { Details: "Connected!" });
+  }
+  if (path === "/session/disconnect" || path === "/session/logout") {
+    if (!user.online && user.session === "gone") return reply(500, "no session");
+    Object.assign(user, { online: false, session: "gone" });
+    return reply(200, { Details: "Disconnected" });
+  }
+  if (path === "/chat/history")
     return reply(200, {
       u1: gateway.chats.map((chat_jid) => ({ chat_jid })),
       other: [{ chat_jid: "5511911111111@s.whatsapp.net" }],
     });
-  if (url.pathname.startsWith("/chat/send/")) {
+  if (path.startsWith("/chat/send/")) {
     if (gateway.hold) await gateway.hold;
     if (gateway.drop === "before") return void res.destroy();
     if (gateway.drop === "halfway") {
@@ -99,7 +151,7 @@ async function respond(req: IncomingMessage, res: ServerResponse): Promise<void>
       return void res.write('{"code":200,', () => res.destroy());
     }
     if (gateway.fail) return reply(gateway.fail.code, gateway.fail.error);
-    if (!gateway.online) return reply(500, "no session");
+    if (!user.online) return reply(500, "no session");
     return reply(200, { Details: "Sent", Timestamp: 1, Id: body.Id });
   }
   return reply(200, { echo: url.search });
@@ -112,7 +164,7 @@ const upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port
 let guard: Guard;
 let now = START;
 const logs: string[] = [];
-const options = {
+const options: GuardOptions = {
   url: upstreamUrl,
   db: ":memory:",
   log: (line: string): void => void logs.push(line),
@@ -147,10 +199,10 @@ const send = (Phone: string, Body = "Hi", Id?: string): ReturnType<typeof client
 const call = (path: string, init?: RequestInit): Promise<Response> =>
   guard.fetch(new Request(`http://guard${path}`, init));
 
-async function event(type: string, payload: unknown = {}): Promise<void> {
+async function event(type: string, payload: unknown = {}, userID = "u1"): Promise<void> {
   const form = new URLSearchParams({
     jsonData: JSON.stringify({ type, event: payload }),
-    userID: "u1",
+    userID,
     instanceName: "Shop",
   });
   const response = await call(guard.eventsPath, { method: "POST", body: form });
@@ -177,6 +229,59 @@ const later = async (ms: number): Promise<void> => {
   await settle();
 };
 
+interface Answer {
+  status: number;
+  /** The number that sent, when it was not the app's own. */
+  from: string | null;
+  data: Record<string, unknown>;
+  error: string;
+}
+/** A request as an app or as the panel, with everything the guard answered. */
+async function ask(path: string, headers: HeadersInit, method = "GET", body?: object): Promise<Answer> {
+  const response = await call(path, { method, headers, ...(body && { body: JSON.stringify(body) }) });
+  const { data = {}, error = "" } = (await response.json()) as Partial<Answer>;
+  return { status: response.status, from: response.headers.get("x-guard-from"), data, error };
+}
+const admin = { authorization: "admin" };
+const text = (token: string, Phone: string, Id?: string, headers: object = {}): Promise<Answer> =>
+  ask("/chat/send/text", { token, ...headers }, "POST", { Phone, Body: "Hi", ...(Id && { Id }) });
+const patch = (id: string, body: object): Promise<Answer> =>
+  ask(`/guard/api/numbers/${id}`, admin, "PATCH", body);
+const list = async (token: string, query = ""): Promise<Record<string, unknown>[]> =>
+  Object.values((await ask(`/guard/messages${query}`, { token })).data) as Record<string, unknown>[];
+
+const user = (id: string, extra: Partial<User> = {}): User => {
+  const one: User = {
+    id,
+    name: `App ${id}`,
+    token: `t${id.slice(1)}`,
+    jid: "",
+    online: false,
+    session: "gone",
+    opens: "online",
+    ...extra,
+  };
+  gateway.others.push(one);
+  return one;
+};
+/** An app that never linked a phone, and a shared number that is linked and sends for it. */
+async function borrows(): Promise<{ app: User; shared: User }> {
+  const app = user("u2");
+  const shared = user("u3", { jid: "5511955550000:1@s.whatsapp.net", online: true });
+  assert.equal((await patch("u2", { backup: "u3" })).status, 200);
+  return { app, shared };
+}
+const notices = (list: NumberNotice[]): string[] =>
+  list.map(({ type, number, reason }) => [type, number.id, ...(reason ? [reason] : [])].join(" "));
+/** Ticks like a running guard does, so nothing is found out later than it would be. */
+async function run(ms: number, step = 5000): Promise<void> {
+  for (const end = now + ms; now < end; ) {
+    now += Math.min(step, end - now);
+    await guard.tick();
+  }
+  await settle();
+}
+
 async function refused(run: Promise<unknown>, code: number, words: RegExp): Promise<void> {
   await assert.rejects(run, (error: unknown) => {
     assert.ok(error instanceof WuzapiError);
@@ -187,13 +292,16 @@ async function refused(run: Promise<unknown>, code: number, words: RegExp): Prom
 }
 
 const failures: string[] = [];
-async function check(name: string, run: () => Promise<void> | void): Promise<void> {
+async function check(name: string, test: () => Promise<void> | void): Promise<void> {
   now = START;
   logs.length = 0;
   Object.assign(gateway, {
     calls: [],
     online: true,
     jid: "5511900000000:7@s.whatsapp.net",
+    session: "held",
+    opens: "online",
+    others: [],
     chats: [],
     registered: {},
     lids: {},
@@ -204,7 +312,7 @@ async function check(name: string, run: () => Promise<void> | void): Promise<voi
   });
   guard = createGuard(options);
   try {
-    await run();
+    await test();
     console.log(`  ok  ${name}`);
   } catch (error) {
     failures.push(name);
@@ -773,6 +881,544 @@ await check("multipart /chat/send/voice respects the reply window, spacing and d
   const refusedLimit = await sendVoice("5511911111119");
   assert.equal(refusedLimit.status, 429);
   assert.equal(gateway.sends().length, 3);
+});
+
+// The backup number
+
+await check("an app that never linked a phone sends through its backup, by the backup's rules", async () => {
+  await borrows();
+  const first = await text("t2", "5511911111111");
+  assert.deepEqual([first.data.Details, first.from], ["Sent", "u3"]);
+  const second = await text("t2", "5511922222222");
+  assert.deepEqual([second.data.Details, second.from], ["Queued", "u3"]);
+  // The shared number's own app stands in the same line.
+  const third = await text("t3", "5511933333333");
+  assert.deepEqual([third.data.Details, third.from], ["Queued", null]);
+  assert.equal(third.data.Timestamp, (START + 40 * MINUTE) / 1000);
+  await later(20 * MINUTE);
+  await later(20 * MINUTE);
+  assert.deepEqual(gateway.from(), ["t3", "t3", "t3"]);
+  assert.deepEqual(gateway.to(), ["5511911111111", "5511922222222", "5511933333333"]);
+});
+
+await check("a backup's daily limit holds for everyone who sends through it", async () => {
+  await borrows();
+  await patch("u3", { perDay: 2 });
+  await text("t3", "5511911111111");
+  await text("t2", "5511922222222");
+  const over = await text("t2", "5511933333333");
+  assert.deepEqual([over.status, over.from], [429, "u3"]);
+  assert.match(over.error, /The backup number already wrote to 2 new people/);
+  await wrote("5511933333333@s.whatsapp.net");
+  assert.equal((await text("t2", "5511933333333")).status, 429, "a reply to another number is no reply");
+});
+
+await check("many requests at once through a backup still take one turn", async () => {
+  await borrows();
+  const answers = await Promise.all(
+    [1, 2, 3, 4, 5, 6].map((last) => text(last % 2 ? "t2" : "t3", `551191111111${last}`))
+  );
+  assert.equal(answers.filter(({ data }) => data.Details === "Sent").length, 1);
+  assert.equal(gateway.sends().length, 1);
+});
+
+await check("a number uses its backup only while it is out, and what already waits stays", async () => {
+  user("u3", { jid: "5511955550000:1@s.whatsapp.net", online: true });
+  await patch("u1", { backup: "u3" });
+  assert.equal((await text("t1", "5511911111111")).from, null);
+  const waits = await text("t1", "5511922222222", "WAITS");
+  assert.equal(waits.data.Details, "Queued");
+  gateway.online = false;
+  await event("Disconnected");
+  const borrowed = await text("t1", "5511933333333");
+  assert.deepEqual([borrowed.data.Details, borrowed.from], ["Sent", "u3"]);
+  await later(30 * MINUTE);
+  assert.deepEqual(gateway.to(), ["5511911111111", "5511933333333"]);
+  gateway.online = true;
+  await event("Connected");
+  await settle();
+  assert.deepEqual(gateway.from(), ["t1", "t3", "t1"]);
+  assert.equal(gateway.sends()[2]?.body.Id, "WAITS");
+  assert.equal((await text("t1", "5511911111111")).from, null);
+});
+
+await check("a number that drops between two looks still reaches its backup, once", async () => {
+  user("u3", { jid: "5511955550000:1@s.whatsapp.net", online: true });
+  await patch("u1", { backup: "u3" });
+  await text("t1", "5511911111111");
+  now += HOUR;
+  await text("t1", "5511911111111");
+  now += 30_000;
+  gateway.online = false;
+  const sent = await text("t1", "5511922222222", undefined, { "x-guard": "now" });
+  assert.deepEqual([sent.status, sent.from], [200, "u3"]);
+  assert.deepEqual(gateway.from(), ["t1", "t1", "t1", "t3"]);
+  assert.deepEqual((await list("t1")).map(({ Status, From }) => [Status, From]), [
+    ["sent", "u3"],
+    ["sent", "u1"],
+    ["sent", "u1"],
+  ]);
+});
+
+await check("a backup's own backup is never used, and nobody backs up themselves", async () => {
+  const { shared } = await borrows();
+  assert.equal((await patch("u3", { backup: "u1" })).status, 200);
+  shared.online = false;
+  const answered = await text("t2", "5511911111111");
+  assert.notEqual(answered.status, 200);
+  assert.ok(!gateway.from().includes("t1"));
+  assert.match((await patch("u2", { backup: "u2" })).error, /its own backup/);
+  assert.match((await patch("u2", { backup: "nobody" })).error, /not a number of this wuzapi/);
+  assert.equal((await patch("u2", { backup: 7 })).status, 400);
+  assert.equal((await patch("u2", { backup: null })).status, 200);
+  shared.online = true;
+  assert.match((await text("t2", "5511911111111")).error, /no session/);
+});
+
+await check("a borrowed message belongs to the app that asked", async () => {
+  await borrows();
+  const outcomes: MessageOutcome[] = [];
+  guard.onOutcome = (outcome): void => void outcomes.push(outcome);
+  await text("t2", "5511911111111", "ONE");
+  await text("t2", "5511922222222", "TWO");
+  await text("t2", "5511933333333", "THREE");
+  const status = await ask("/guard/messages/TWO", { token: "t2" });
+  assert.deepEqual([status.data.Status, status.data.From], ["queued", "u3"]);
+  assert.equal((await ask("/guard/messages/TWO", { token: "t3" })).status, 404);
+  assert.equal((await ask("/guard/messages/TWO", { token: "t3" }, "DELETE")).status, 404);
+  assert.deepEqual(await list("t3"), []);
+  assert.deepEqual((await list("t2", "?status=queued")).map(({ Id }) => Id), ["TWO", "THREE"]);
+  assert.equal((await ask("/guard/messages?status=nope", { token: "t2" })).status, 400);
+
+  // The owner of the shared number can't tell which Ids others used, so the answer says it.
+  const clash = await text("t3", "5511944444444", "TWO");
+  assert.equal(clash.status, 409);
+  assert.match(clash.error, /Another app used this Id/);
+  assert.equal((await text("t2", "5511922222222", "TWO")).data.Details, "Queued");
+
+  assert.equal((await ask("/guard/messages/THREE", { token: "t2" }, "DELETE")).status, 200);
+  assert.equal((await ask("/guard/messages/THREE", { token: "t2" }, "DELETE")).status, 409);
+  await later(20 * MINUTE);
+  await later(20 * MINUTE);
+  assert.equal(gateway.sends().length, 2);
+  assert.deepEqual(outcomes, [
+    {
+      askedBy: "u2",
+      numberId: "u3",
+      messageId: "TWO",
+      recipient: "5511922222222",
+      status: "sent",
+      error: null,
+      at: START + 20 * MINUTE,
+    },
+  ]);
+});
+
+await check("an app hears about a waiting message that can't go out anymore", async () => {
+  await borrows();
+  const outcomes: string[] = [];
+  guard.onOutcome = ({ askedBy, messageId, status }): void => {
+    outcomes.push(`${askedBy} ${messageId} ${status}`);
+    throw new Error("the listener broke");
+  };
+  await text("t2", "5511911111111");
+  await text("t2", "5511922222222", "PANEL");
+  await text("t2", "5511933333333", "FAILS");
+  await text("t2", "5511944444444", "REMOVED");
+  const { data } = await ask("/guard/api/state", admin);
+  const numbers = data.numbers as { id: string; waiting: { id: number; askedBy: string }[] }[];
+  const [first] = numbers.find(({ id }) => id === "u3")!.waiting;
+  assert.equal(first?.askedBy, "u2");
+  await ask(`/guard/api/messages/${first?.id}/cancel`, admin, "POST");
+  gateway.fail = { code: 500, error: "error sending message: server returned error 463" };
+  await later(20 * MINUTE);
+  gateway.fail = null;
+  await call("/admin/users/u3/full", { method: "DELETE", headers: admin });
+  assert.deepEqual(outcomes, ["u2 PANEL failed", "u2 FAILS failed", "u2 REMOVED failed"]);
+  const status = await ask("/guard/messages/REMOVED", { token: "t2" });
+  assert.deepEqual([status.data.Status, status.data.Error], [
+    "failed",
+    "The number that would send this was removed",
+  ]);
+});
+
+await check("a phone linked months after its user was created is still a new number", async () => {
+  const { app } = await borrows();
+  await text("t2", "5511911111111");
+  now += 60 * DAY;
+  Object.assign(app, { jid: "5511977770000:1@s.whatsapp.net", online: true });
+  await event("PairSuccess", { ID: app.jid }, "u2");
+  await settle();
+  const { data } = await ask("/guard/number", { token: "t2" });
+  assert.deepEqual([data.Status, data.Phone, data.Limit], ["connected", "5511977770000", 5]);
+});
+
+await check("a number check goes through the backup too", async () => {
+  await borrows();
+  const checked = await ask("/user/check", { token: "t2" }, "POST", { Phone: ["5511911111111"] });
+  assert.deepEqual([checked.status, checked.from], [200, "u3"]);
+  assert.equal(gateway.calls.at(-1)?.headers.token, "t3");
+});
+
+await check("an app reads its own number, and knows when it can send", async () => {
+  const { shared } = await borrows();
+  await text("t2", "5511911111111");
+  await text("t2", "5511922222222");
+  await text("t3", "5511933333333");
+  const read = async (token: string): Promise<unknown> => (await ask("/guard/number", { token })).data;
+  assert.deepEqual(await read("t2"), {
+    Id: "u2",
+    Phone: null,
+    Status: "none",
+    Backup: { Phone: "5511955550000", Status: "connected" },
+    CanSend: true,
+    Limit: 20,
+    UsedToday: 3,
+    Waiting: 1,
+  });
+  shared.online = false;
+  assert.deepEqual(await read("t3"), {
+    Id: "u3",
+    Phone: "5511955550000",
+    Status: "disconnected",
+    Backup: null,
+    CanSend: false,
+    Limit: 20,
+    UsedToday: 3,
+    Waiting: 1,
+  });
+  await event("TemporaryBan", {}, "u3");
+  const { Backup, CanSend } = (await read("t2")) as { Backup: unknown; CanSend: boolean };
+  assert.deepEqual([Backup, CanSend], [{ Phone: "5511955550000", Status: "restricted" }, false]);
+  assert.equal((await ask("/guard/number", { token: "wrong" })).status, 401);
+  assert.equal((await ask("/guard/number", { token: "t2" }, "POST")).status, 405);
+});
+
+await check("a file from the first version opens, keeps its queue and learns the new columns", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "guard-"));
+  const db = join(folder, "guard.db");
+  try {
+    const old = new DatabaseSync(db);
+    old.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE numbers (
+        id TEXT PRIMARY KEY, token TEXT, phone TEXT, settings TEXT NOT NULL,
+        first_seen_at INTEGER NOT NULL, restricted_at INTEGER,
+        turn_person TEXT, turn_at INTEGER NOT NULL DEFAULT 0, free_at INTEGER NOT NULL DEFAULT 0,
+        last_event_at INTEGER
+      );
+      CREATE TABLE people (
+        number_id TEXT NOT NULL, person TEXT NOT NULL, opened_on TEXT, last_in_at INTEGER, address TEXT,
+        PRIMARY KEY (number_id, person)
+      ) WITHOUT ROWID;
+      CREATE TABLE aliases (
+        number_id TEXT NOT NULL, lid TEXT NOT NULL, phone TEXT NOT NULL,
+        PRIMARY KEY (number_id, lid)
+      ) WITHOUT ROWID;
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, number_id TEXT NOT NULL, message_id TEXT NOT NULL,
+        person TEXT NOT NULL, recipient TEXT NOT NULL, path TEXT NOT NULL, preview TEXT NOT NULL,
+        body TEXT, status TEXT NOT NULL, opened INTEGER NOT NULL, error TEXT,
+        created_at INTEGER NOT NULL, settled_at INTEGER,
+        UNIQUE (number_id, message_id)
+      );
+      INSERT INTO meta VALUES ('events_key', 'kept');
+      INSERT INTO numbers VALUES ('u1', 't1', '${personKey("5511987650000")}',
+        '{"paced":true,"minMinutes":30,"maxMinutes":30,"perDay":7,"age":"established","typing":true}',
+        ${START - DAY}, NULL, '${personKey("5511911111111")}', ${START}, ${START + 30 * MINUTE}, NULL);
+      INSERT INTO people VALUES ('u1', '${personKey("5511922222222")}', '2026-01-15', NULL, NULL);
+      INSERT INTO messages VALUES (1, 'u1', 'OLD', '${personKey("5511922222222")}', '5511922222222', '/chat/send/text',
+        'Hi', '{"Phone":"5511922222222","Body":"Hi","Id":"OLD"}', 'queued', 1, NULL, ${START}, NULL);
+    `);
+    old.close();
+    // The first version kept the phone without its ninth digit. It is still the same phone.
+    gateway.jid = "5511987650000:7@s.whatsapp.net";
+    for (const time of ["first", "second"]) {
+      guard.close();
+      guard = createGuard({ ...options, db });
+      const status = await ask("/guard/messages/OLD", { token: "t1" });
+      assert.equal(status.data.Status, "queued", `the ${time} time it opens`);
+    }
+    const { data } = await ask("/guard/number", { token: "t1" });
+    assert.deepEqual([data.Phone, data.Limit, data.Waiting], ["5511987650000", 7, 1]);
+    assert.equal(gateway.count("/chat/history"), 0, "its chats were read by the first version");
+    user("u3", { jid: "5511955550000:1@s.whatsapp.net", online: true });
+    assert.equal((await patch("u1", { backup: "u3" })).data.minMinutes, 30);
+    await later(30 * MINUTE);
+    assert.deepEqual(gateway.to(), ["5511922222222"]);
+    guard.close();
+    guard = createGuard({ ...options, db });
+    gateway.online = false;
+    assert.equal((await text("t1", "5511933333333")).from, "u3");
+  } finally {
+    guard.close();
+    guard = createGuard(options);
+    rmSync(folder, { recursive: true });
+  }
+});
+
+// Keeping numbers up
+
+await check("a dropped number comes back by itself, and a short drop is not news", async () => {
+  const told: NumberNotice[] = [];
+  guard.close();
+  guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+  await send("5511911111111");
+  await run(MINUTE);
+  // whatsmeow still holds the session and tries by itself, so the guard keeps out of it.
+  gateway.online = false;
+  await event("Disconnected");
+  await run(4 * MINUTE);
+  assert.equal(gateway.count("/session/connect"), 0);
+  gateway.online = true;
+  await event("Connected");
+  await run(MINUTE);
+  assert.deepEqual(told, []);
+
+  // wuzapi gave up and dropped the session.
+  Object.assign(gateway, { online: false, session: "gone" });
+  await event("Disconnected");
+  await run(2 * MINUTE);
+  assert.equal(gateway.count("/session/connect"), 1);
+  assert.deepEqual(gateway.calls.find(({ path }) => path === "/session/connect")?.body, {
+    Subscribe: ["Message", "Connected"],
+    Immediate: true,
+  });
+  assert.equal(gateway.online, true);
+  assert.deepEqual(told, []);
+});
+
+await check("the owner hears once when a number stays down, once a day after that, and when it is back", async () => {
+  const told: NumberNotice[] = [];
+  guard.close();
+  guard = createGuard({
+    ...options,
+    onNumber: (notice): void => {
+      told.push(notice);
+      throw new Error("the pager broke");
+    },
+  });
+  await send("5511911111111");
+  await run(MINUTE);
+  const dropped = now;
+  Object.assign(gateway, { online: false, session: "gone", opens: "nowhere" });
+  await event("Disconnected");
+  await run(4 * MINUTE + 50_000);
+  assert.deepEqual(told, []);
+  await run(20_000);
+  assert.deepEqual(told, [
+    {
+      type: "down",
+      number: { id: "u1", name: "Shop", phone: "5511900000000" },
+      since: dropped,
+      reason: "connection_lost",
+    },
+  ]);
+  assert.ok(logs.some((line) => /onNumber failed.*the pager broke/.test(line)));
+  await run(23 * HOUR, 30_000);
+  assert.equal(told.length, 1);
+  const tries = gateway.count("/session/connect");
+  assert.ok(tries > 80 && tries < 130, `${tries} tries in a day`);
+  await run(HOUR + 5 * MINUTE, 30_000);
+  assert.deepEqual(notices(told), ["down u1 connection_lost", "down u1 connection_lost"]);
+
+  const gaveUp = gateway.count("/session/connect");
+  await run(5 * HOUR, MINUTE);
+  assert.equal(gateway.count("/session/connect"), gaveUp, "a day of trying is enough");
+  // Somebody fixed it by hand, in wuzapi itself.
+  gateway.online = true;
+  await run(16 * MINUTE);
+  assert.equal(told.at(-1)?.type, "up");
+  assert.equal(told.at(-1)?.since, dropped);
+});
+
+await check("the first look finds what happened while the guard was off", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "guard-"));
+  const told: NumberNotice[] = [];
+  const started = { ...options, db: join(folder, "guard.db"), onNumber: (notice: NumberNotice): void => void told.push(notice) };
+  try {
+    guard.close();
+    guard = createGuard(started);
+    await send("5511911111111");
+    guard.close();
+    Object.assign(gateway, { online: false, session: "gone" });
+    now += HOUR;
+    guard = createGuard(started);
+    await guard.tick();
+    await run(20_000);
+    assert.equal(gateway.count("/session/qr"), 0, "wuzapi may be starting too");
+    await run(2 * MINUTE);
+    assert.equal(gateway.online, true);
+    assert.deepEqual(told, []);
+  } finally {
+    guard.close();
+    guard = createGuard(options);
+    rmSync(folder, { recursive: true });
+  }
+});
+
+await check("wuzapi being down is news too, and not a reason to reconnect", async () => {
+  const told: NumberNotice[] = [];
+  guard.close();
+  guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+  await send("5511911111111");
+  await run(MINUTE);
+  gateway.mute = true;
+  await run(10 * MINUTE, 10_000);
+  assert.deepEqual(notices(told), ["down u1 wuzapi_unreachable"]);
+  gateway.mute = false;
+  await run(5 * MINUTE, 10_000);
+  assert.deepEqual(notices(told).slice(1), ["up u1 wuzapi_unreachable"]);
+  assert.equal(gateway.count("/session/connect"), 0);
+});
+
+const RESTRICTIONS: [string, object, string][] = [
+  ["TemporaryBan", { Code: 101 }, "temporary_ban"],
+  ["LoggedOut", { Reason: 403 }, "locked"],
+  ["LoggedOut", { Reason: 406 }, "banned"],
+  ["AccountReachoutTimelock", { is_active: true }, "reachout_timelock"],
+];
+for (const [type, payload, reason] of RESTRICTIONS)
+  await check(`a number restricted by ${type} ${reason} is stopped and never reconnected`, async () => {
+    const told: NumberNotice[] = [];
+    guard.close();
+    guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+    user("u3", { jid: "5511955550000:1@s.whatsapp.net", online: true });
+    await patch("u1", { backup: "u3" });
+    await send("5511911111111");
+    await event(type, payload);
+    // wuzapi delivers an event again when it got no answer.
+    await event(type, payload);
+    await settle();
+    assert.equal(gateway.count("/session/disconnect"), 1);
+    assert.equal(gateway.count("/session/logout"), 0);
+    await event("Disconnected");
+    await run(3 * HOUR, 30_000);
+    assert.equal(gateway.count("/session/connect"), 0);
+    assert.deepEqual(notices(told), [`restricted u1 ${reason}`]);
+    assert.equal((await text("t1", "5511922222222")).from, "u3");
+
+    // The owner checked the phone and connects it again.
+    await ask("/session/connect", { token: "t1" }, "POST", { Immediate: true });
+    await event("Connected");
+    await settle();
+    assert.deepEqual(notices(told).slice(1), [`up u1 ${reason}`]);
+    assert.equal((await text("t1", "5511911111111")).from, null);
+  });
+
+await check("a restriction WhatsApp lifts is not a restriction", async () => {
+  await send("5511911111111");
+  await event("AccountReachoutTimelock", { is_active: false });
+  await settle();
+  assert.equal(gateway.count("/session/disconnect"), 0);
+  assert.equal((await ask("/guard/number", { token: "t1" })).data.Status, "connected");
+});
+
+await check("wuzapi hears about a restriction until it answers", async () => {
+  await send("5511911111111");
+  gateway.mute = true;
+  await event("TemporaryBan");
+  await settle();
+  gateway.mute = false;
+  assert.equal(gateway.online, true);
+  await run(3 * MINUTE);
+  assert.equal(gateway.online, false);
+  assert.equal((await ask("/guard/number", { token: "t1" })).data.Status, "restricted");
+});
+
+await check("a number that was logged out waits for a person", async () => {
+  const told: NumberNotice[] = [];
+  guard.close();
+  guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+  await send("5511911111111");
+  Object.assign(gateway, { online: false, session: "gone" });
+  await event("LoggedOut", { Reason: 401 });
+  await run(HOUR, 30_000);
+  assert.equal(gateway.count("/session/connect"), 0);
+  assert.deepEqual(notices(told), ["logged_out u1 unlinked"]);
+  gateway.online = true;
+  await event("PairSuccess", { ID: gateway.jid });
+  await settle();
+  assert.deepEqual(notices(told).slice(1), ["up u1 unlinked"]);
+});
+
+await check("a logout nobody announced is found, and the linking code it opened is closed", async () => {
+  const told: NumberNotice[] = [];
+  guard.close();
+  guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+  await send("5511911111111");
+  await run(MINUTE);
+  Object.assign(gateway, { online: false, session: "gone", opens: "linking" });
+  await run(5 * MINUTE);
+  assert.deepEqual(notices(told), ["logged_out u1 session_ended"]);
+  assert.equal(gateway.count("/session/connect"), 1);
+  assert.equal(gateway.session, "gone");
+});
+
+await check("somebody linking a phone is left alone", async () => {
+  await send("5511911111111");
+  await run(MINUTE);
+  Object.assign(gateway, { online: false, session: "gone", opens: "linking" });
+  await event("Disconnected");
+  await ask("/session/connect", { token: "t1" }, "POST", { Immediate: true });
+  await run(4 * MINUTE);
+  assert.equal(gateway.session, "linking");
+  assert.equal(gateway.count("/session/connect"), 1);
+});
+
+await check("a number disconnected on purpose stays that way, and nobody is paged", async () => {
+  const told: NumberNotice[] = [];
+  guard.close();
+  guard = createGuard({ ...options, onNumber: (notice): void => void told.push(notice) });
+  await send("5511911111111");
+  await run(MINUTE);
+  await ask("/session/disconnect", { token: "t1" }, "POST", {});
+  await event("Disconnected");
+  await run(2 * DAY, 10 * MINUTE);
+  assert.equal(gateway.count("/session/connect"), 0);
+  assert.deepEqual(told, []);
+  await ask("/session/connect", { token: "t1" }, "POST", { Immediate: true });
+  await run(3 * MINUTE);
+  assert.equal((await ask("/guard/number", { token: "t1" })).data.Status, "connected");
+});
+
+await check("the pause between two tries grows, then settles", () => {
+  assert.equal(retryMs(0), 30_000);
+  assert.equal(retryMs(MINUTE), MINUTE);
+  assert.equal(retryMs(10 * MINUTE), 3 * MINUTE);
+  assert.equal(retryMs(15 * MINUTE), 15 * MINUTE);
+});
+
+await check("another spelling of a send route is still a send", async () => {
+  await send("5511911111111");
+  for (const path of ["/chat/%73end/text", "/chat/send/%74ext"]) {
+    const { data } = await ask(path, { token: "t1" }, "POST", { Phone: "5511922222222", Body: "Hi" });
+    assert.equal(data.Details, "Queued", path);
+  }
+  // wuzapi reads this one as a route it doesn't have, so it must arrive as it came.
+  await ask("/chat/%2573end/text", { token: "t1" }, "POST", { Phone: "5511922222222", Body: "Hi" });
+  assert.equal(gateway.calls.at(-1)?.path, "/chat/%2573end/text");
+});
+
+// What the modules beside the guard get
+
+await check("a module beside the guard sends and asks by the same rules", async () => {
+  await borrows();
+  const { host } = guard;
+  assert.deepEqual(await host.whoIs("t2"), { id: "u2" });
+  assert.equal(await host.whoIs("wrong"), null);
+  const code = { Phone: "5511911111111", Body: "123" };
+  await host.send("t2", "/chat/send/text", code, { atOnce: false });
+  const waits = await host.send("t2", "/chat/send/text", { ...code, Phone: "5511922222222" }, { atOnce: false });
+  assert.match(await waits.text(), /Queued/);
+  const now = await host.send("t2", "/chat/send/text", { ...code, Phone: "5511933333333" }, { atOnce: true });
+  assert.deepEqual([now.headers.get("x-guard-from"), gateway.sends().length], ["u3", 2]);
+  const checked = await host.call("/user/check", "t2", { Phone: ["5511911111111"] });
+  assert.equal(checked.headers.get("x-guard-from"), "u3");
+  assert.match(await (await host.call("/session/status", "t2")).text(), /"id":"u2"/);
+  assert.equal(host.now(), START);
+  assert.ok(host.db.prepare("SELECT count(*) AS total FROM messages").get()?.total);
 });
 
 upstream.close();
