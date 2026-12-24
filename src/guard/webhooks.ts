@@ -5,7 +5,7 @@
  * Each number has one address and one line of events. An event leaves the line
  * when the app answers 2xx, when it refuses it for good, or after 24 hours, and
  * the guard erases its text at that moment. Until then the ones behind it wait,
- * so an app never reads "read" before "sent". Lines don't share anything: a dead
+ * so an app gets them in the order they came. Lines don't share anything: a dead
  * address holds back only its own number.
  */
 import { createHmac, randomBytes } from "node:crypto";
@@ -24,6 +24,7 @@ import {
 import { Refused, answering, bodyOf, callerOf, done } from "./codes.js";
 import { object, parseObject, text } from "./events.js";
 import { BadAddress, findTarget, post } from "./post.js";
+import { refuse } from "./refuse.js";
 import { transaction } from "./transaction.js";
 import type {
   AppEvent,
@@ -127,6 +128,8 @@ export interface QueuedOutcome {
   /** The one it left from. Another one when the message went through the backup number. */
   numberId: string;
   messageId: string;
+  /** As the app wrote it. */
+  recipient: string;
   status: "sent" | "failed" | "unknown" | "canceled";
   error: string | null;
 }
@@ -516,7 +519,7 @@ export function createWebhooks(host: GuardHost, options: WebhooksOptions = {}): 
     try {
       url = (await findTarget(Url, network)).url.toString();
     } catch (error) {
-      if (error instanceof BadAddress) throw new Refused("bad_request", error.message);
+      if (error instanceof BadAddress) return refuse("bad_address", error.message);
       throw error;
     }
     const { phone, state } = lineOf(id);
@@ -556,8 +559,11 @@ export function createWebhooks(host: GuardHost, options: WebhooksOptions = {}): 
 
   return {
     async handle(request, path) {
-      const route = path === "/webhook" && routes[request.method];
-      return route ? answering(() => route(request)) : null;
+      if (path !== "/webhook") return null;
+      const route = routes[request.method];
+      return route
+        ? answering(() => route(request))
+        : refuse("bad_method", "Use PUT, GET or DELETE.");
     },
 
     onRawEvent(userId, _contentType, raw) {
@@ -565,17 +571,17 @@ export function createWebhooks(host: GuardHost, options: WebhooksOptions = {}): 
       if (parsed) record(userId, () => read(userId, parsed));
     },
 
-    onOutcome({ askedBy, numberId, messageId, status, error }) {
+    onOutcome({ askedBy, numberId, messageId, recipient, status, error }) {
       const now = host.now();
       const number = refOf(askedBy);
-      const sentFrom = refOf(numberId);
+      const message = { messageId, to: recipient, sentFrom: refOf(numberId) };
       // An id that failed can be used again, so the time is part of what makes this outcome this one.
       const key = `${messageId}:${now}`;
       record(askedBy, () =>
         emit(
           status === "sent"
-            ? appEvent("message.sent", number, key, now, { messageId, sentFrom })
-            : appEvent("message.failed", number, key, now, { messageId, sentFrom, status, error })
+            ? appEvent("message.sent", number, key, now, message)
+            : appEvent("message.failed", number, key, now, { ...message, status, error })
         )
       );
     },
