@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A body that WuzAPI reads and the guard can't, such as JSON with something after it, is now a 400. It used to skip the queue and the daily limit
+- A carousel that WuzAPI couldn't confirm counts as `unknown`, so it is never sent twice
+- A user removed with `/preserve-devices` takes its queue along, like one removed with `/full`
+- An error while the guard looks at its queues is a line in the log. It used to end the process
 - The same `Id` twice is one message for replies and groups too. Only messages to other people had it
 - A call without an answer keeps the reason in `cause`, so "nothing is listening" and "it hung up" are not the same error
 - A reply to a Brazilian phone registered without the ninth digit now goes to the address WhatsApp knows, like any other message

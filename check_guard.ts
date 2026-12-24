@@ -217,6 +217,7 @@ async function event(type: string, payload: unknown = {}, userID = "u1", beside 
   assert.equal(response.status, 200);
 }
 
+const asJson = { "content-type": "application/json" };
 const wrote = (Chat: string, extra: object = {}): Promise<void> =>
   event("Message", {
     Info: { Chat, Sender: Chat, IsFromMe: false, IsGroup: false, Timestamp: new Date(now).toISOString(), ...extra },
@@ -569,12 +570,22 @@ await check("a send that fails says why by name, in wuzapi's own words", async (
     [500, "Error sending message: timed out", "may_have_arrived"],
     [500, "error sending message: no LID found for x from server", "not_on_whatsapp"],
     [500, "error sending message: server returned error 463", "not_sent"],
+    [500, "carousel delivery unconfirmed; do not automatically resend", "may_have_arrived"],
     [400, "missing Body in Payload", "bad_request"],
   ] as const) {
     gateway.fail = { code, error };
     const answered = await text("t1", "5511911111111");
     assert.deepEqual(answered, { status: code, from: null, data: { Code: name }, error });
   }
+});
+
+await check("a body the guard can't read goes nowhere", async () => {
+  const post = (body: string): Promise<Response> =>
+    call("/chat/send/text", { method: "POST", headers: { token: "t1" }, body });
+  // Go stops reading at the end of the first object, and takes the last of two names.
+  for (const body of ['{"Phone":"5511911111111","Body":"Hi"} x', '{"Phone":"1","phone":"2","Body":"Hi"}', ""])
+    assert.equal((await post(body)).status, 400, body);
+  assert.equal(gateway.sends().length, 0);
 });
 
 await check("the same Id is one message for a reply and for a group too", async () => {
@@ -678,7 +689,53 @@ await check("the app that already read the events still gets them, unchanged", a
   app.closeAllConnections();
 });
 
-await check("a number removed from wuzapi takes its queue along", async () => {
+await check("a number's own events address speaks for that number only", async () => {
+  user("u2");
+  const post = (path: string, userID: string): Promise<Response> =>
+    call(path, { method: "POST", headers: asJson, body: JSON.stringify({ type: "Connected", userID, event: {} }) });
+  const own = guard.eventsPathOf("u1");
+  assert.equal((await post(own, "u1")).status, 200);
+  assert.equal((await post(own, "u2")).status, 401);
+  assert.equal((await post(own.replace("user=u1", "user=u2"), "u2")).status, 401);
+  assert.equal((await post(own.replace("user=u1&", ""), "u1")).status, 401);
+});
+
+await check("a second copy of an old logout says nothing about the new link", async () => {
+  const app = createServer((_req, res) => void res.writeHead(429).end());
+  await new Promise<void>((done) => app.listen(0, "127.0.0.1", done));
+  const told = listening({ eventsTo: `http://127.0.0.1:${(app.address() as AddressInfo).port}` });
+  const post = async (type: string, payload: object): Promise<void> => {
+    const body = JSON.stringify({ type, userID: "u1", event: payload });
+    assert.equal((await call(guard.eventsPath, { method: "POST", headers: asJson, body })).status, 502);
+    await settle();
+  };
+  await send("5511911111111");
+  await post("LoggedOut", { OnConnect: false, Reason: 401 });
+  assert.equal(told.length, 1);
+  await post("PairSuccess", { ID: "5511900000000:8@s.whatsapp.net" });
+  await post("Connected", {});
+  const news = told.length;
+  now += MINUTE;
+  await post("LoggedOut", { OnConnect: false, Reason: 401 });
+  assert.equal(told.length, news, notices(told).join());
+  // Much later it is a new logout.
+  now += HOUR;
+  await post("LoggedOut", { OnConnect: false, Reason: 401 });
+  assert.equal(told.length, news + 1);
+  app.close();
+  app.closeAllConnections();
+});
+
+await check("a look at the queues that fails is a line in the log, not the end", async () => {
+  guard.start();
+  guard.host.db.close();
+  await new Promise((done) => setTimeout(done, 1100));
+  guard.stop();
+  assert.match(logs.join("\n"), /One look at the queues failed/);
+  guard = createGuard(options);
+});
+
+for (const route of ["full", "preserve-devices"]) await check(`a number removed with /${route} takes its queue along`, async () => {
   await send("5511911111111");
   await send("5511922222222", "Waits");
   const admin = { authorization: "admin" };
@@ -689,7 +746,7 @@ await check("a number removed from wuzapi takes its queue along", async () => {
     return data.numbers[0]!.waiting.length + data.recent.length;
   };
   assert.equal(await waiting(), 2);
-  await call("/admin/users/u1/full", { method: "DELETE", headers: admin });
+  await call(`/admin/users/u1/${route}`, { method: "DELETE", headers: admin });
   assert.equal(await waiting(), 0);
 });
 
@@ -1001,6 +1058,15 @@ await check("an app that never linked a phone sends through its backup, by the b
   await later(20 * MINUTE);
   assert.deepEqual(gateway.from(), ["t3", "t3", "t3"]);
   assert.deepEqual(gateway.to(), ["5511911111111", "5511922222222", "5511933333333"]);
+});
+
+await check("a backup lends itself to write to people, not to groups or its own status", async () => {
+  await borrows();
+  for (const to of ["1203@g.us", "status@broadcast"]) {
+    const { from, data } = await text("t2", to);
+    assert.deepEqual([from, data], [null, { Code: "unavailable" }]);
+  }
+  assert.equal(gateway.sends().filter((sent) => sent.headers.token === "t3").length, 0);
 });
 
 await check("a backup's daily limit holds for everyone who sends through it", async () => {
@@ -1714,7 +1780,7 @@ await check("the guard looks after what comes through it, and only once it saw i
   const linked = (id: string, extra: Partial<User> = {}): User =>
     user(id, { jid: `551196666000${id.slice(1)}:1@s.whatsapp.net`, online: true, ...extra });
   const reads = linked("u2");
-  const posts = linked("u3", { webhook: `http://guard${guard.eventsPath}` });
+  const posts = linked("u3", { webhook: `http://guard${guard.eventsPathOf("u3")}` });
   const chosen = linked("u4");
   const backup = linked("u5");
   const never = linked("u6", { online: false });

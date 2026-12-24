@@ -13,8 +13,8 @@ export interface Outcome {
 /** No connection, or it dropped while whatsmeow was still looking the person up. */
 const OFFLINE =
   /no session|websocket not connected|not logged in|contain a device JID|disconnected before info query/i;
-/** How wuzapi starts an error that came from the send itself. Any other error is from before it. */
-const ATTEMPTED = /^(error sending|failed to send)\b/i;
+/** How wuzapi words an error that came from the send itself. Any other error is from before it. */
+const ATTEMPTED = /^(error sending|failed to send)\b|\bdelivery unconfirmed\b/i;
 /** What whatsmeow raises inside a send while it still prepares the message. */
 const NEVER_LEFT =
   /no LID found|failed to (get|fetch|prefetch|marshal)\b|encryption failed|unknown server|must be a user JID/i;

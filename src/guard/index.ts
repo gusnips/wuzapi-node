@@ -20,7 +20,7 @@
  * phone's linked devices, whose session somebody closed, or that nobody uses through
  * the guard.
  */
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -120,6 +120,8 @@ const isSendRoute = (pathname: string): boolean =>
 type ForwardBody = ReadableStream<Uint8Array<ArrayBuffer>> | Uint8Array<ArrayBuffer> | string | null;
 
 const SEND_TIMEOUT_MS = 120_000;
+/** wuzapi sends an event again for about 8 minutes when it got an error for an answer. */
+const RESENDS_MS = 15 * 60_000;
 const CALL_TIMEOUT_MS = 15_000;
 const TOKEN_TTL_MS = 60_000;
 /** How long to leave an offline number alone before asking again. */
@@ -282,6 +284,10 @@ function formField(form: FormData, name: string): string {
   return "";
 }
 
+/** Two fields that differ only in case: wuzapi reads one of them, and it may not be the one we read. */
+const isRepeated = (names: Iterable<string>, name: string): boolean =>
+  [...names].filter((one) => one.toLowerCase() === name.toLowerCase()).length > 1;
+
 async function parseSendPayload(request: Request, recipientField: string): Promise<ParsedSend> {
   const isMultipart = (request.headers.get("content-type") ?? "")
     .toLowerCase()
@@ -297,7 +303,7 @@ async function parseSendPayload(request: Request, recipientField: string): Promi
       return {
         kind: "multipart",
         bytes,
-        parsed: true,
+        parsed: !isRepeated(form.keys(), recipientField),
         recipient: formField(form, recipientField),
         requestedId: formField(form, "Id"),
       };
@@ -306,7 +312,8 @@ async function parseSendPayload(request: Request, recipientField: string): Promi
     }
   }
   const raw = await request.text();
-  const body = parseObject(raw);
+  const fields = parseObject(raw);
+  const body = fields && !isRepeated(Object.keys(fields), recipientField) ? fields : null;
   return {
     kind: "json",
     raw,
@@ -363,6 +370,8 @@ const sameSecret = (a: string, b: string): boolean =>
 export class Guard {
   /** The address wuzapi's `WUZAPI_GLOBAL_WEBHOOK` must point to, after the guard's own host. */
   readonly eventsPath: string;
+  /** Bans, locks and logouts the guard learned from but had to refuse, and when. */
+  private readonly refusedNews = new Map<string, number>();
   /** @internal What the guard lends to the modules on top of it. */
   readonly host: GuardHost;
 
@@ -480,7 +489,9 @@ export class Guard {
 
   /** Starts sending what waits. Without it the guard answers, but nothing leaves the queue. */
   start(): this {
-    this.timer ??= setInterval(() => void this.tick(), 1000);
+    this.timer ??= setInterval(() => {
+      this.tick().catch((error: unknown) => this.log(`One look at the queues failed: ${String(error)}`));
+    }, 1000);
     return this;
   }
 
@@ -527,7 +538,7 @@ export class Guard {
       if (path === "/chat/history" && url.searchParams.getAll("chat_jid").includes("index"))
         return await this.chats(request, url);
       const response = await this.forward(request, url, request.body);
-      const [, removed] = /^\/admin\/users\/([^/]+)(\/full)?$/.exec(path) ?? [];
+      const [, removed] = /^\/admin\/users\/([^/]+)(\/(full|preserve-devices))?$/.exec(path) ?? [];
       if (removed && method === "DELETE" && response.ok) this.removed(removed);
       if (method === "POST" && path.startsWith("/session/"))
         await this.byHand(path, tokenOf(request, url), response.status);
@@ -730,11 +741,12 @@ export class Guard {
   /**
    * Which number sends for an app: its own while it can, then its backup. One hop only, so
    * nobody follows a chain to a number the owner never chose. With both out, a number that
-   * has a phone keeps its own queue. `fresh` asks wuzapi about both.
+   * has a phone keeps its own queue. `fresh` asks wuzapi about both. `to` is null for a
+   * group or a status: another number has its own, so it can't stand in there.
    */
   private async route(
     token: string,
-    { to = "", fresh = false }: { to?: string; fresh?: boolean } = {}
+    { to = "", fresh = false }: { to?: string | null; fresh?: boolean } = {}
   ): Promise<Route | null> {
     const ask = (of: string): Promise<Sender | null> => (fresh ? this.meet(of) : this.senderOf(of));
     const own = await ask(token);
@@ -742,7 +754,7 @@ export class Guard {
     const alone: Route = { own, backup: null, sender: own, token };
     const id = this.store.number(own.id)?.settings.backup;
     const spare = id ? this.store.number(id) : null;
-    if (!spare?.token) return alone;
+    if (!spare?.token || to === null) return alone;
     const manages = await this.reaches(own, token, to);
     if (manages && !fresh) return alone;
     const backup = await ask(spare.token);
@@ -893,15 +905,21 @@ export class Guard {
     const recipientField = url.pathname === "/chat/send/poll" ? "group" : "Phone";
     const parsed = await parseSendPayload(request, recipientField);
     const token = tokenOf(request, url);
-    const hasPayload = parsed.kind === "multipart" ? parsed.parsed : parsed.body !== null;
-    const to = personKey(parsed.recipient) ? parsed.recipient : "";
+    // Go reads bodies that we can't, so one that goes on unread would skip the queue and the limit.
+    if (parsed.kind === "multipart" ? !parsed.parsed : !parsed.body)
+      return refuse(
+        400,
+        "bad_request",
+        `The guard can't read this body. Send valid JSON, with ${recipientField} only once.`
+      );
+    const to = personKey(parsed.recipient) ? parsed.recipient : null;
     let route: Route | null = null;
     try {
-      if (hasPayload && token) route = await this.route(token, { to });
+      if (token) route = await this.route(token, { to });
     } catch {
       return cantReach();
     }
-    // wuzapi explains a bad request better than we would.
+    // Nobody has this token. wuzapi says so.
     if (!route) return this.forward(request, url, wireBody(parsed));
     const messageId = parsed.requestedId || newMessageId();
     const { response, offline } = await this.sendBy(route, request, url, parsed, messageId);
@@ -1693,14 +1711,38 @@ export class Guard {
     return this.page(path);
   }
 
+  /**
+   * Where wuzapi posts the events of one number, when that number has a webhook of its own.
+   * Its app can read this address in `/session/status`, so the key in it is good for that
+   * number only. `eventsPath` is for wuzapi's global webhook, which no app can read.
+   */
+  eventsPathOf(userId: string): string {
+    return `/guard/events?user=${encodeURIComponent(userId)}&key=${this.eventsKeyOf(userId)}`;
+  }
+
+  private eventsKeyOf(userId: string): string {
+    return createHmac("sha256", this.eventsKey).update(userId).digest("hex");
+  }
+
   private async onEvent(request: Request, url: URL): Promise<Response> {
-    if (!sameSecret(url.searchParams.get("key") ?? "", this.eventsKey))
-      return answer(401, "Wrong key. Copy the address again from the panel at /guard.");
+    const user = url.searchParams.get("user");
+    const expected = user === null ? this.eventsKey : this.eventsKeyOf(user);
+    const wrongKey = (): Response =>
+      answer(401, "Wrong key. Copy the address again from the panel at /guard.");
+    if (!sameSecret(url.searchParams.get("key") ?? "", expected)) return wrongKey();
     const raw = await request.text();
     const contentType = request.headers.get("content-type") ?? "";
     const event = parseEvent(contentType, raw, this.now());
+    if (user !== null && event?.userId !== user) return wrongKey();
+    const isBadNews =
+      event?.connection === "restricted" ||
+      event?.connection === "logged_out" ||
+      event?.reachout?.locked === true;
+    const digest = isBadNews ? createHash("sha256").update(raw).digest("hex") : "";
+    // The number may work again by the time a second copy comes, so only the first one counts.
+    const isCopy = this.now() - (this.refusedNews.get(digest) ?? -Infinity) < RESENDS_MS;
     let saved = true;
-    if (event) {
+    if (event && !isCopy) {
       saved = this.tellAddons(`Event ${event.type} of ${event.userId}`, (addon) =>
         addon.onRawEvent?.(event.userId, contentType, raw)
       );
@@ -1710,6 +1752,7 @@ export class Guard {
       ? await this.passOn(this.eventsTo, request, raw)
       : answer(200, { Details: "Read" });
     // wuzapi sends it again after an error.
+    if (isBadNews && saved && !response.ok && !isCopy) this.refusedNews.set(digest, this.now());
     return saved ? response : answer(500, "The guard could not save this event.");
   }
 
@@ -1918,7 +1961,9 @@ export class Guard {
   private adopt(user: Json): void {
     const [name, token] = [text(user.name), text(user.token)];
     const number = this.numberFor(text(user.id), text(user.jid) ? "established" : "new");
-    const used = number.used || text(user.webhook).includes(this.eventsPath);
+    const webhook = text(user.webhook);
+    const isOurs = [this.eventsPath, this.eventsPathOf(number.id)].some((path) => webhook.includes(path));
+    const used = number.used || isOurs;
     if (number.name !== name || number.token !== token || number.used !== used)
       this.store.saveNumber({ ...number, name, token, used });
   }
@@ -1951,6 +1996,7 @@ export class Guard {
           at: times.get(message.row) ?? now,
         })),
         lastEventAt: number.lastEventAt,
+        eventsPath: this.eventsPathOf(id),
       };
     });
     return answer(200, {

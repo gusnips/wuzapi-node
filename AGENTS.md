@@ -108,6 +108,7 @@ What must stay true:
 - **Text is kept only while a message waits.** `settle` clears it.
 - Every other route passes through untouched, answers included. Two exceptions: `/user/check` can go through the backup, and `chat_jid=index` answers only the caller's own chats.
 - **The guard only looks after numbers that something uses.** Listing the users, in the panel or anywhere else, never reconnects one: its owner may have turned it off.
+- **An app can read its own number's webhook address**, key included. `eventsPathOf` makes a key that is good for one number, and `eventsPath` is only for WuzAPI's global webhook.
 - **A module goes through `guard.fetch`**, the same door as an app. It never writes core's tables, and it deletes its own rows in `forget`.
 
 ## Working in this codebase
