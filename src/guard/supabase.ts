@@ -138,10 +138,7 @@ function addressOf(request: Request): string {
  * what comes after `/guard`. Null when the request is for somebody else.
  */
 export function createSupabase(
-  host: GuardHost & {
-    /** Would a message leave right now, from this number or its backup? Not about the daily limit. */
-    canSend(token: string): Promise<boolean>;
-  },
+  host: GuardHost,
   /** For tests: the pause that ends the 4 seconds. */
   sleep: (ms: number) => Promise<unknown> = (ms) => wait(ms, undefined, { ref: false })
 ): {

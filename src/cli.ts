@@ -21,6 +21,11 @@ Options (or environment variables):
                     http://user:password@host:port. Each number gets a session
                     of its own: the guard adds -session-<id> to the user. It
                     holds a password, so prefer the variable. (GUARD_PROXY)
+  --allow-private-webhooks
+                    Lets an app on this machine or network get its events, for
+                    example at http://localhost:3000. Off, so that nobody with
+                    a number's token can reach inside your network.
+                    (GUARD_ALLOW_PRIVATE_WEBHOOKS=true)
   --help            Show this text.
 
 The wuzapi address can also come from WUZAPI_URL.`;
@@ -40,6 +45,10 @@ async function main(): Promise<void> {
       db: { type: "string", default: env.GUARD_DB ?? "wuzapi-guard.db" },
       "events-to": { type: "string", default: env.GUARD_EVENTS_TO ?? "" },
       proxy: { type: "string", default: env.GUARD_PROXY ?? "" },
+      "allow-private-webhooks": {
+        type: "boolean",
+        default: env.GUARD_ALLOW_PRIVATE_WEBHOOKS === "true",
+      },
       help: { type: "boolean", default: false },
     },
   });
@@ -69,6 +78,7 @@ async function main(): Promise<void> {
     db: values.db,
     ...(eventsTo && { eventsTo }),
     ...(proxy && { proxy }),
+    allowPrivateWebhooks: values["allow-private-webhooks"],
   }).start();
 
   const server = createServer((incoming, outgoing) => {

@@ -10,8 +10,9 @@ import { closeSync, openSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_SETTINGS, isAge, parseSettings } from "./policy.js";
 import type { NumberAge, NumberSettings } from "./policy.js";
-import { DOWN_REASONS, parseObject } from "./events.js";
-import type { DownReason } from "./events.js";
+import { parseObject } from "./events.js";
+import { DOWN_REASONS } from "../read-event.js";
+import type { DownReason } from "../read-event.js";
 
 /** `failed` never left. `unknown` may have arrived: wuzapi stopped answering halfway. */
 export type MessageStatus = "queued" | "sending" | "sent" | "failed" | "unknown" | "canceled";

@@ -3,28 +3,9 @@
  * a LID, and how the number's connection is doing. It keeps no text and nobody's name.
  */
 import { personKey, phoneIn } from "./policy.js";
+import type { DownReason } from "../read-event.js";
 
 export type Json = Record<string, unknown>;
-
-/**
- * Why a number stopped working.
- * - `connection_lost`: it dropped and did not come back.
- * - `wuzapi_unreachable`: wuzapi itself does not answer.
- * - `unlinked`: it left the phone's linked devices.
- * - `session_ended`: the link is gone and WhatsApp's reason never got here.
- * - `temporary_ban`, `locked`, `banned`, `reachout_timelock`: WhatsApp restricted it.
- */
-export const DOWN_REASONS = [
-  "connection_lost",
-  "wuzapi_unreachable",
-  "unlinked",
-  "session_ended",
-  "temporary_ban",
-  "locked",
-  "banned",
-  "reachout_timelock",
-] as const;
-export type DownReason = (typeof DOWN_REASONS)[number];
 
 export interface GuardEvent {
   userId: string;

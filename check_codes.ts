@@ -80,7 +80,7 @@ const upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port
 let now = START;
 const logs: string[] = [];
 let guard: Guard;
-let host: GuardHost & { canSend(token: string): Promise<boolean> };
+let host: GuardHost;
 let codes: ReturnType<typeof createCodes>;
 let supabase: ReturnType<typeof createSupabase>;
 /** Ends the 4 seconds of the Supabase call that is waiting. */

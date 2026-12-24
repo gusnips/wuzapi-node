@@ -28,9 +28,12 @@
     "src",
     "vite.config.ts",
     "vite.panel.config.ts",
+    "check_codes.ts",
+    "check_events.ts",
     "check_guard.ts",
     "check_mcp.ts",
     "check_pairing.ts",
-    "check_response_handling.ts"
+    "check_response_handling.ts",
+    "check_together.ts"
   ]
 }

@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Backup number**: when a number is offline, restricted or was never linked, its messages leave from another number you pick. An app with no phone of its own can send
+- **The guard brings numbers back**: it reconnects one whose connection dropped, and tells you when one stops, once a day while it is out, and when it is back (`onNumber`)
+- **Webhooks from the guard**: `PUT /guard/webhook` posts signed events in one small shape, in order, and tries again for 24 hours. `verifyWebhook` checks them, and `readEvent` turns a raw WuzAPI event into the same shape
+- **Login codes**: `POST /guard/codes` and `POST /guard/codes/check`. The guard makes, sends and checks the code
+- **Supabase phone sign-in**: `PUT /guard/supabase` gives you the address and the secret for Supabase's Send SMS hook
+- **MCP server** at `/guard/mcp`, so an AI agent can use one number, under the same rules
+- `GET /guard/number`, `PATCH /guard/number`, `GET /guard/messages` and `DELETE /guard/messages/:id`, with the number's own token
+- `GET /guard/media/:id`: the file of a message, for 30 days
+- `client.guard`, with a method for each of those routes, and `guardRefusal(error)`, which reads why the guard said no
+- Every send answers `queued`, so you know whether it waits
+- `--proxy`: each number you add gets a session of its own on your proxy
+- `Pairing` knows a restricted number, and passes on how long the phone has used WhatsApp
+
+### Changed
+
+- The guard's refusals have a name in `data.Code`, and `data.RetryAfter` when waiting helps
+
+### Fixed
+
+- A reply to a Brazilian phone registered without the ninth digit now goes to the address WhatsApp knows, like any other message
+- An app that asks for its list of chats through the guard gets only its own. WuzAPI answers with everybody's
+
+### Added
+
 - The guard is an MCP server at `/guard/mcp`, so an AI agent can use one number: send, read chats, find people by name, see and cancel what waits, send and check login codes, and set the webhook. What it sends follows the guard's rules
 - `client.guard`: one method for each of the guard's own routes. `guardRefusal(error)` says why the guard said no, and how long to wait
 - Every send answers `queued`: true when the guard is holding the message

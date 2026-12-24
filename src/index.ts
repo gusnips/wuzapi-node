@@ -14,6 +14,21 @@ export type {
   PairingState,
 } from "./pairing.js";
 
+// Webhooks: what wuzapi and the guard post to your app
+export { verifyWebhook, WebhookSignatureError } from "./verify-webhook.js";
+export type { VerifyWebhookInput } from "./verify-webhook.js";
+export { APP_EVENTS, readEvent, readHistoryMessage } from "./read-event.js";
+export type {
+  AppEvent,
+  AppEventData,
+  AppEventType,
+  ChatMessage,
+  ChatMessageType,
+  HistoryRow,
+  NumberChange,
+  NumberRef,
+} from "./read-event.js";
+
 // All types
 export * from "./types/index.js";
 

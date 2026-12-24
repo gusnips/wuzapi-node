@@ -24,7 +24,10 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
+import { createCodes } from "./codes.js";
 import { list, object, parseEvent, parseObject, text } from "./events.js";
+import { createMcp } from "./mcp.js";
+import { createMedia } from "./media.js";
 import { neverOpened, readOutcome, unanswered } from "./outcome.js";
 import {
   gapMs,
@@ -54,12 +57,15 @@ import {
   SENDER_REMOVED,
   STOPPED_HALFWAY,
 } from "./store.js";
-import type { DownReason, GuardEvent, Json } from "./events.js";
+import { createSupabase } from "./supabase.js";
+import { createWebhooks } from "./webhooks.js";
+import type { DownReason } from "../read-event.js";
+import type { GuardEvent, Json } from "./events.js";
 import type { GuardAddon, GuardHost, MessageOutcome } from "./host.js";
 import type { Outcome } from "./outcome.js";
 import type { MessageRow, MessageView, NumberRow } from "./store.js";
 
-export type { DownReason } from "./events.js";
+export type { DownReason } from "../read-event.js";
 export type { GuardAddon, GuardHost, MessageOutcome } from "./host.js";
 export type { MessageStatus } from "./store.js";
 export type { NumberAge, NumberSettings } from "./policy.js";
@@ -76,6 +82,8 @@ export interface GuardOptions {
    * created through the guard gets it with a `-session-` of its own in the user name.
    */
   proxy?: string;
+  /** Lets `PUT /guard/webhook` take an address inside this network, for apps on the same machine. */
+  allowPrivateWebhooks?: boolean;
   /** Called when a number stops working, once a day while it is out, and when it is back. */
   onNumber?: (notice: NumberNotice) => void | Promise<void>;
   /** Called with one line when something needs a look. Default: `console.warn`. */
@@ -1934,5 +1942,12 @@ export class Guard {
 
 /** `createGuard({ url: "http://localhost:8080" }).start()`, then serve `guard.fetch`. */
 export function createGuard(options: GuardOptions): Guard {
-  return new Guard(options);
+  const guard = new Guard(options);
+  const { host } = guard;
+  return guard
+    .use(createWebhooks(host, { allowPrivate: options.allowPrivateWebhooks }))
+    .use(createMedia(host))
+    .use(createCodes(host))
+    .use(createSupabase(host))
+    .use({ handle: createMcp(host, guard.fetch) });
 }

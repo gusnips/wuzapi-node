@@ -141,6 +141,7 @@ const host = (): GuardHost => ({
   log: (line) => void logs.push(line),
   whoIs: async (token) => (USERS[token] ? { id: USERS[token] } : null),
   send: async () => assert.fail("events never send"),
+  canSend: async () => true,
   call: async (path, token, body) => {
     wuzapi.calls.push({ path, token, ...(body && { body }) });
     if (path !== "/session/status") return wuzapi.file();

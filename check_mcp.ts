@@ -111,6 +111,7 @@ const host: GuardHost = {
     if (token === "down") throw new Error("no answer");
     return token === "t1" ? { id: "u1" } : null;
   },
+  canSend: async () => true,
   call: async (path, _token, body) => answer(path, body),
   send: async (_token, path, body, { atOnce }) => {
     wuzapi.sends.push({ path, body, atOnce });
