@@ -10,6 +10,7 @@ export type {
   PairingAnswer,
   PairingOptions,
   PairingRequest,
+  PairingStart,
   PairingState,
 } from "./pairing.js";
 
