@@ -560,13 +560,11 @@ export class Guard {
 
     if (!known) this.store.open(number.id, person, day);
 
-    const jsonBody = parsed.kind === "json" ? parsed.body : null;
-    const words = jsonBody ? wordsOf(jsonBody) : "";
-    const full = jsonBody
-      ? parsed.requestedId
-        ? parsed.raw
-        : JSON.stringify({ ...jsonBody, Id: messageId })
-      : "";
+    const words = parsed.kind === "json" && parsed.body ? wordsOf(parsed.body) : "";
+    let full = "";
+    if (parsed.kind === "json" && parsed.body) {
+      full = parsed.requestedId ? parsed.raw : JSON.stringify({ ...parsed.body, Id: messageId });
+    }
     const message = this.store.addMessage({
       numberId: number.id,
       messageId,
