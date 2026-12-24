@@ -135,13 +135,13 @@ interface Answer {
   headers: Headers;
 }
 async function ask(
-  route: ReturnType<typeof createCodes>,
+  module: { handle: ReturnType<typeof createCodes>["handle"] },
   method: string,
   path: string,
   body?: unknown,
   headers: Record<string, string> = { token: "t1" }
 ): Promise<Answer> {
-  const response = await route(
+  const response = await module.handle(
     new Request(`http://guard/guard${path}`, {
       method,
       headers,
@@ -396,11 +396,11 @@ await check("no token, no codes", async () => {
 
 await check("routes of other modules are left alone", async () => {
   const request = (method: string): Request => new Request("http://guard/x", { method });
-  assert.equal(await codes(request("GET"), "/codes"), null);
-  assert.equal(await codes(request("POST"), "/webhook"), null);
-  assert.equal(await supabase(request("POST"), "/supabase"), null);
-  assert.equal(await supabase(request("GET"), "/supabase/abc"), null);
-  assert.equal(await supabase(request("GET"), "/number"), null);
+  assert.equal(await codes.handle(request("GET"), "/codes"), null);
+  assert.equal(await codes.handle(request("POST"), "/webhook"), null);
+  assert.equal(await supabase.handle(request("POST"), "/supabase"), null);
+  assert.equal(await supabase.handle(request("GET"), "/supabase/abc"), null);
+  assert.equal(await supabase.handle(request("GET"), "/number"), null);
 });
 
 // Supabase
@@ -436,7 +436,7 @@ async function gotrue(
     body: stream ?? body,
     duplex: "half",
   };
-  const response = await supabase(new Request(hook.Url, init), pathname.slice("/guard".length));
+  const response = await supabase.handle(new Request(hook.Url, init), pathname.slice("/guard".length));
   assert.ok(response);
   assert.match(response.headers.get("content-type") ?? "", /application\/json/);
   assert.equal(response.headers.get("retry-after"), null);
@@ -650,6 +650,31 @@ await check("the status says whether a code would leave, to any browser", async 
   const unknown = await status("/supabase/nope/status");
   refusedWith(unknown, 404, "not_found");
   assert.equal(unknown.headers.get("access-control-allow-origin"), "*");
+});
+
+await check("a number WhatsApp keeps from writing first is the same answer, with the time left", async () => {
+  // What the guard answers during that lock to a send that can't wait.
+  const locked = { code: 503, error: "WhatsApp stopped this number.", data: { Code: "unavailable" }, success: false };
+  host.send = async () => Response.json(locked, { status: 503, headers: { "retry-after": "3600" } });
+  const answer = await send();
+  refusedWith(answer, 503, "unavailable");
+  assert.equal(answer.data.RetryAfter, 3600);
+  refusal(503, /right now/, await gotrue(await save()));
+});
+
+await check("a user removed from wuzapi leaves nothing behind", async () => {
+  const hook = await save();
+  await ask(supabase, "PUT", "/supabase", {}, { token: "t2" });
+  await send();
+  await send({}, "t2");
+  await gotrue(hook, { body: smsCall("14155550101") });
+  codes.forget("u1");
+  supabase.forget("u1");
+  const rows = (table: string): Json[] => host.db.prepare(`SELECT * FROM ${table}`).all();
+  assert.deepEqual(rows("codes").map((row) => row.number_id), ["u2"]);
+  assert.deepEqual(rows("supabase_hooks").map((row) => row.number_id), ["u2"]);
+  assert.equal(rows("supabase_sends").length, 0);
+  supabase.forget("nobody");
 });
 
 upstream.close();
