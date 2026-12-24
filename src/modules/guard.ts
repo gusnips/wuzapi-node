@@ -1,4 +1,5 @@
 import { BaseClient, WuzapiError } from "../client.js";
+import { neverOpened } from "../guard/outcome.js";
 import type { RequestOptions } from "../types/common.js";
 import type {
   CancelGuardMessageResponse,
@@ -20,9 +21,16 @@ import type {
   UpdateGuardNumberRequest,
 } from "../types/guard.js";
 
-/** Why the guard said no, from the error a call threw. Null when it is another kind of error. */
+/**
+ * Why the guard said no, from the error a call threw. Null when it is another kind of error.
+ *
+ * No answer counts too: `unavailable` when the call never reached the server, and
+ * `may_have_arrived` when it did and nothing came back.
+ */
 export function guardRefusal(error: unknown): GuardRefusal | null {
   if (!(error instanceof WuzapiError)) return null;
+  if (error.code === 0 && error.cause)
+    return { Code: neverOpened(error) ? "unavailable" : "may_have_arrived" };
   const { data } = (error.details ?? {}) as { data?: Partial<GuardRefusal> | null };
   const { Code, RetryAfter } = data ?? {};
   if (typeof Code !== "string") return null;

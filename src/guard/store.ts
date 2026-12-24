@@ -108,7 +108,12 @@ export type MessageView = Pick<
 export type NewMessage = Pick<
   MessageRow,
   "numberId" | "askedBy" | "messageId" | "person" | "recipient" | "path" | "preview" | "opened" | "createdAt"
-> & { status: "queued" | "sending"; body: string | null };
+> & {
+  status: "queued" | "sending";
+  body: string | null;
+  /** A reply or a group message: it never waited, so it is in nobody's line. */
+  straight?: boolean;
+};
 
 type Row = Record<string, unknown>;
 const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
@@ -157,6 +162,7 @@ const ADDED_COLUMNS = [
   ["numbers", "next_age", "TEXT"],
   ["numbers", "locked_until", "INTEGER"],
   ["messages", "asked_by", "TEXT"],
+  ["messages", "straight", "INTEGER"],
 ] as const;
 /** Until then a number with a token had its chats read, and every message left from the number that asked. */
 const FILL_COLUMNS = `
@@ -506,7 +512,7 @@ export class GuardStore {
     this.db
       .prepare(
         `INSERT INTO messages (number_id, asked_by, message_id, person, recipient, path, preview,
-           body, status, opened, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           body, status, opened, straight, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         message.numberId,
@@ -519,6 +525,7 @@ export class GuardStore {
         message.body,
         message.status,
         message.opened ? 1 : 0,
+        message.straight ? 1 : 0,
         message.createdAt
       );
     const saved = this.message(message.numberId, message.messageId);
@@ -564,10 +571,11 @@ export class GuardStore {
     return text(this.db.prepare("SELECT body FROM messages WHERE id = ?").get(row)?.body) ?? "";
   }
 
-  /** Everything still on its way for one number, oldest first. */
+  /** Everything in one number's queue, oldest first. What left outside the queue holds nobody back. */
   pending(numberId: string): MessageRow[] {
     return this.db
-      .prepare(`${MESSAGES} WHERE m.status IN ('queued', 'sending') AND m.number_id = ? ORDER BY m.id`)
+      .prepare(`${MESSAGES} WHERE m.status IN ('queued', 'sending') AND m.straight IS NOT 1
+           AND m.number_id = ? ORDER BY m.id`)
       .all(numberId)
       .map(toMessage);
   }

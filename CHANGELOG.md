@@ -20,16 +20,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET /guard/number`, `PATCH /guard/number`, `GET /guard/messages` and `DELETE /guard/messages/:id`, with the number's own token
 - `GET /guard/media/:id`: the file of a message, for 30 days
 - `client.guard`, with a method for each of those routes, and `guardRefusal(error)`, which reads why the guard said no
+- `timeout` in the client's config: how many milliseconds to wait for an answer
 - Every send answers `queued`, so you know whether it waits
 - `--proxy`: each number you add gets a session of its own on your proxy
 - `Pairing` knows a restricted number, and passes on how long the phone has used WhatsApp
 
 ### Changed
 
-- The guard's refusals have a name in `data.Code`, and `data.RetryAfter` when waiting helps
+- The guard's refusals have a name in `data.Code`, and `data.RetryAfter` when waiting helps. A send that WuzAPI refused has one too, so an app knows if the message may have arrived
 
 ### Fixed
 
+- The same `Id` twice is one message for replies and groups too. Only messages to other people had it
+- A call without an answer keeps the reason in `cause`, so "nothing is listening" and "it hung up" are not the same error
 - A reply to a Brazilian phone registered without the ninth digit now goes to the address WhatsApp knows, like any other message
 - An app that asks for its list of chats through the guard gets only its own. WuzAPI answers with everybody's
 

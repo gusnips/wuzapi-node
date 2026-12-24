@@ -6,6 +6,8 @@ export interface WuzapiConfig {
   token?: string;
   /** Admin token, sent as the `Authorization` header on `/admin/*` endpoints. */
   adminToken?: string;
+  /** Milliseconds to wait for an answer. Without it, a call waits for as long as the server takes. */
+  timeout?: number;
   debug?: boolean;
 }
 

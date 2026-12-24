@@ -28,7 +28,7 @@ import { createCodes } from "./codes.js";
 import { list, object, parseEvent, parseObject, text } from "./events.js";
 import { createMcp } from "./mcp.js";
 import { createMedia } from "./media.js";
-import { neverOpened, readOutcome, unanswered } from "./outcome.js";
+import { nameOf, neverOpened, readOutcome, unanswered } from "./outcome.js";
 import {
   gapMs,
   GIVE_UP_MS,
@@ -230,11 +230,21 @@ function refuse(
   );
 }
 
+/** What wuzapi said about a send that failed, word for word, plus the name of the reason. */
+function named(response: Response, raw: string, outcome: Outcome): Response {
+  const envelope = parseObject(raw);
+  if (!envelope || outcome.status === "sent") return response;
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  const data = { Code: nameOf(outcome, response.status) };
+  return Response.json({ ...envelope, data }, { status: response.status, headers });
+}
+
 const noMessage = (): Response =>
   refuse(
     404,
     "not_found",
-    "The guard has no message with this Id. Replies go straight to wuzapi."
+    "The guard has no message with this Id. A reply is kept only when your app chose its Id."
   );
 
 const unauthorized = (): Response =>
@@ -330,7 +340,8 @@ function signed(response: Response, from: string, askedBy: string): Response {
   return response;
 }
 
-const wireBody = (parsed: ParsedSend): string | Uint8Array<ArrayBuffer> =>
+type WireBody = string | Uint8Array<ArrayBuffer>;
+const wireBody = (parsed: ParsedSend): WireBody =>
   parsed.kind === "multipart" ? parsed.bytes : parsed.raw;
 
 /** What the person will read, for the panel and for how long typing takes. */
@@ -916,31 +927,61 @@ export class Guard {
       response: signed(response, sender.id, askedBy),
       offline,
     });
-    const straight = async (body = wireBody(parsed)): Promise<Attempt> => {
-      const { response, outcome } = await this.attempt(request, url, body, token);
+    /**
+     * Leaves now, outside the queue and the limits. It is written down only when the app chose
+     * the Id, because then the same Id again must not be a second message.
+     */
+    const straight = async (
+      person: string,
+      payload: () => WireBody | Promise<WireBody> = () => wireBody(parsed)
+    ): Promise<Attempt> => {
+      const kept = parsed.requestedId
+        ? this.store.addMessage({
+            numberId: sender.id,
+            askedBy,
+            messageId,
+            person,
+            recipient: parsed.recipient,
+            path: url.pathname,
+            preview: "",
+            body: null,
+            status: "sending",
+            opened: false,
+            straight: true,
+            createdAt: this.now(),
+          })
+        : null;
+      const { response, outcome } = await this.attempt(request, url, await payload(), token);
+      if (kept) this.store.settle(kept, outcome.status, outcome.error, this.now());
       return done(response, outcome.offline);
+    };
+    /** The answer for an Id that was used before. Null when this one may leave. */
+    const usedId = (): Attempt | null => {
+      const earlier = this.store.asked(askedBy, messageId);
+      if (earlier && earlier.status !== "failed" && earlier.status !== "canceled")
+        return { response: signed(this.repeat(earlier), earlier.numberId, askedBy), offline: false };
+      const taken = this.store.message(sender.id, messageId);
+      if (!taken || taken.askedBy === askedBy) return null;
+      return done(
+        refuse(409, "id_taken", "Another app used this Id on the number that sends. Use a new Id.")
+      );
     };
     const key = personKey(parsed.recipient);
     // Groups are not covered, and neither is a number that never had a phone.
-    if (!key || !this.store.number(sender.id)?.phone) return straight();
+    if (!key || !this.store.number(sender.id)?.phone)
+      return usedId() ?? straight(parsed.recipient);
     if (sender.online && !key.endsWith("@lid") && !this.met(sender.id, key))
       await this.learnLid(sender.id, token, parsed.recipient, key);
     const number = this.store.number(sender.id);
-    if (!number) return straight();
+    if (!number) return usedId() ?? straight(key);
 
     // From here to the send there is no `await`, so two requests can't take the same turn.
     const now = this.now();
     const person = this.store.resolve(number.id, key);
     const pending = this.store.pending(number.id);
 
-    const earlier = this.store.asked(askedBy, messageId);
-    if (earlier && earlier.status !== "failed" && earlier.status !== "canceled")
-      return { response: signed(this.repeat(earlier), earlier.numberId, askedBy), offline: false };
-    const taken = this.store.message(number.id, messageId);
-    if (taken && taken.askedBy !== askedBy)
-      return done(
-        refuse(409, "id_taken", "Another app used this Id on the number that sends. Use a new Id.")
-      );
+    const used = usedId();
+    if (used) return used;
 
     const inLine = pending.some((message) => message.person === person);
     const known = this.store.person(number.id, person);
@@ -948,9 +989,11 @@ export class Guard {
     const answers = this.replied(known?.lastInAt ?? null, now);
     if (!inLine && answers) {
       // A multipart body goes as it came, so its phone does too.
-      if (parsed.kind === "multipart" || !sender.online) return straight();
+      if (parsed.kind === "multipart" || !sender.online) return straight(person);
       const { recipient, raw } = parsed;
-      return straight(await this.addressed({ numberId: number.id, person, recipient }, token, raw));
+      return straight(person, () =>
+        this.addressed({ numberId: number.id, person, recipient }, token, raw)
+      );
     }
     const locked = !answers && this.isLocked(number);
     if (locked && (atOnce || parsed.kind === "multipart")) {
@@ -1019,7 +1062,7 @@ export class Guard {
 
     if (goesNow) {
       const giveTurnBack = this.takeTurn(number, person, now);
-      let payload: string | Uint8Array<ArrayBuffer>;
+      let payload: WireBody;
       if (parsed.kind === "multipart") {
         payload = parsed.bytes;
       } else {
@@ -1040,13 +1083,14 @@ export class Guard {
   private async attempt(
     request: Request,
     url: URL,
-    body: string | Uint8Array<ArrayBuffer>,
+    body: WireBody,
     token: string
   ): Promise<{ response: Response; outcome: Outcome }> {
     try {
       const response = await this.relay(request, url, body, token);
       const reply = await response.clone().text();
-      return { response, outcome: readOutcome(response.status, reply) };
+      const outcome = readOutcome(response.status, reply);
+      return { response: named(response, reply, outcome), outcome };
     } catch (error) {
       return { response: this.explain(error, request, url), outcome: unanswered(error) };
     }

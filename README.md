@@ -214,7 +214,9 @@ curl -H "token: your-user-token" http://localhost:8090/guard/messages/3EB0...
 When the number has written to all the new people it can today, the answer is
 `429`, with `Retry-After` in seconds.
 
-Send your own `Id` if your app retries: the same `Id` twice is one message.
+Send your own `Id` if your app retries: the same `Id` twice is one message, for 7
+days. It also lets you ask what became of a reply. The guard doesn't keep the
+replies that come without one.
 
 In TypeScript, every send tells you whether it waits:
 
@@ -251,6 +253,21 @@ try {
   if (!refusal) throw error;
 }
 ```
+
+A send that fails has a name too, next to WuzAPI's own words:
+
+| `Code`             | Did it leave?                                             |
+| ------------------ | --------------------------------------------------------- |
+| `unavailable`      | No. The number is offline, or nothing answers there       |
+| `bad_request`      | No. Something in the request is wrong                     |
+| `not_on_whatsapp`  | No. This phone has no WhatsApp                            |
+| `not_sent`         | No. The error says why                                    |
+| `daily_limit`      | No. Wait `RetryAfter` seconds                             |
+| `may_have_arrived` | Nobody knows. Look at the chat before you send it again   |
+
+A call waits for as long as the server takes. To stop waiting, give the client a
+limit in milliseconds: `new WuzapiClient({ apiUrl, token, timeout: 30_000 })`. A
+send that ran out of time is `may_have_arrived`.
 
 ### Send without waiting
 

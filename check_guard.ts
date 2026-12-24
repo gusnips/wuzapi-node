@@ -562,6 +562,65 @@ for (const drop of ["before", "halfway"] as const)
     assert.equal(gateway.sends().length, 1);
   });
 
+await check("a send that fails says why by name, in wuzapi's own words", async () => {
+  await wrote("5511911111111@s.whatsapp.net");
+  for (const [code, error, name] of [
+    [500, "no session", "unavailable"],
+    [500, "Error sending message: timed out", "may_have_arrived"],
+    [500, "error sending message: no LID found for x from server", "not_on_whatsapp"],
+    [500, "error sending message: server returned error 463", "not_sent"],
+    [400, "missing Body in Payload", "bad_request"],
+  ] as const) {
+    gateway.fail = { code, error };
+    const answered = await text("t1", "5511911111111");
+    assert.deepEqual(answered, { status: code, from: null, data: { Code: name }, error });
+  }
+});
+
+await check("the same Id is one message for a reply and for a group too", async () => {
+  await wrote("5511911111111@s.whatsapp.net");
+  for (const to of ["5511911111111", "1203@g.us"]) {
+    const before = gateway.sends().length;
+    // Twice at once, the way an app does it when its first call takes too long.
+    let open = (): void => {};
+    gateway.hold = new Promise((done) => (open = done));
+    const first = text("t1", to, `ID-${to}`);
+    await settle();
+    assert.deepEqual((await text("t1", to, `ID-${to}`)).data, { Code: "being_sent" });
+    open();
+    gateway.hold = null;
+    assert.equal((await first).status, 200);
+    assert.equal((await text("t1", to, `ID-${to}`)).data.Details, "Sent");
+    assert.equal(gateway.sends().length, before + 1);
+    // An answer that got lost: nobody knows, so it isn't sent again.
+    gateway.drop = "halfway";
+    assert.deepEqual((await text("t1", to, `LOST-${to}`)).data, { Code: "may_have_arrived" });
+    gateway.drop = null;
+    assert.deepEqual((await text("t1", to, `LOST-${to}`)).data, { Code: "may_have_arrived" });
+    assert.equal(gateway.sends().length, before + 2);
+    assert.equal((await ask(`/guard/messages/LOST-${to}`, { token: "t1" })).data.Status, "unknown");
+    // One that never left can go again with the same Id.
+    gateway.fail = { code: 500, error: "no session" };
+    assert.equal((await text("t1", to, `OFF-${to}`)).status, 500);
+    gateway.fail = null;
+    assert.equal((await text("t1", to, `OFF-${to}`)).data.Details, "Sent");
+  }
+});
+
+await check("a reply on its way doesn't send the next one to the queue", async () => {
+  await wrote("5511911111111@s.whatsapp.net");
+  let open = (): void => {};
+  gateway.hold = new Promise((done) => (open = done));
+  const both = ["ONE", "TWO"].map((id) => text("t1", "5511911111111", id));
+  await settle();
+  open();
+  gateway.hold = null;
+  assert.deepEqual((await Promise.all(both)).map(({ data }) => data.Details), ["Sent", "Sent"]);
+  // Without an Id of the app's own there is nothing to repeat, so nothing is kept.
+  await text("t1", "5511911111111");
+  assert.equal((await list("t1")).length, 2);
+});
+
 await check("a wuzapi that is down got nothing, so the same Id can try again", async () => {
   const listen = (port: number): Promise<Server> =>
     new Promise((done) => {

@@ -21,6 +21,18 @@ const NEVER_LEFT =
 /** WhatsApp got the message and refused it. 463 is the common one: this number may not write first to that person. */
 const REFUSED = /server returned error \d+/i;
 
+/** WhatsApp has no account for this phone. */
+export const NOT_ON_WHATSAPP = /no LID found/i;
+
+/** The name an app branches on when a send failed, the same ones the login codes use. */
+export function nameOf(outcome: Outcome, status: number): string {
+  if (outcome.status === "unknown") return "may_have_arrived";
+  if (outcome.offline) return "unavailable";
+  if (status === 400) return "bad_request";
+  if (status === 401) return "unauthorized";
+  return NOT_ON_WHATSAPP.test(outcome.error ?? "") ? "not_on_whatsapp" : "not_sent";
+}
+
 /**
  * Did the message leave? Only an error that proves it didn't counts as `failed`.
  * Anything vaguer may have arrived, and is never sent twice.

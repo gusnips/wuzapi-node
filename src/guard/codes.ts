@@ -7,7 +7,7 @@
  */
 import { createHash, randomInt, timingSafeEqual } from "node:crypto";
 import { list, object, parseObject, text } from "./events.js";
-import { readOutcome } from "./outcome.js";
+import { NOT_ON_WHATSAPP, readOutcome } from "./outcome.js";
 import { personKey, phoneForms } from "./policy.js";
 import type { Json } from "./events.js";
 import type { GuardHost } from "./host.js";
@@ -165,7 +165,7 @@ export async function deliver(
       "No WhatsApp number can send right now. Check it at /guard.",
       retryAfter
     );
-  if (/no LID found/i.test(reason))
+  if (NOT_ON_WHATSAPP.test(reason))
     throw new Refused("not_on_whatsapp", "This phone number is not on WhatsApp.");
   throw new Refused("not_sent", `The code was not sent: ${reason}`);
 }
