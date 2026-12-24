@@ -108,7 +108,7 @@ For someone who can't scan, ask for a code to type on the phone. It works while 
 const { linkingCode } = await pairing.code("5511999998888");
 ```
 
-WhatsApp gives out about five of these codes in 30 minutes, so `Pairing` stops at three. When it can't go on it throws a `PairingError`, and its `reason` is `"phone"`, `"not-ready"`, `"wait"` (with `retryAfter`, in seconds) or `"stuck"`.
+WhatsApp gives out about five of these codes in 30 minutes, so `Pairing` stops at three. When it can't go on it throws a `PairingError`, and its `reason` is `"phone"`, `"not-ready"`, `"wait"` (with `retryAfter`, in seconds), `"restricted"` or `"stuck"`.
 
 One server for many numbers? Pass the token on each call: `pairing.read({ token })`. A number with no events yet needs `new Pairing(client, { events: ["Message"] })`.
 
@@ -119,10 +119,17 @@ app.post("/admin/whatsapp", requireAdmin, async (req, res) => res.json(await pai
 ```
 
 ```tsx
-<WhatsAppNumber askAge={false} request={(body) => post("/admin/whatsapp", body)} />
+<WhatsAppNumber request={(body) => post("/admin/whatsapp", body)} />
 ```
 
 `handle` answers a refusal as `{ problem: "wait", retryAfter: 60 }` instead of throwing, so the screen can explain it. `pairing.unlink()` logs the phone out from your own code.
+
+With the [guard](#-guard-space-out-your-messages) in front, the screen does two more things:
+
+- It asks how long the phone has used WhatsApp, and the guard sets the daily limit by the answer.
+- It shows when WhatsApp restricted the number. `Pairing` links that number again only after its owner says that WhatsApp works on the phone. In your own code, that is `pairing.read({ recovered: true })`.
+
+Without the guard, the screen still asks about the phone, and the answer changes nothing. `askAge={false}` hides the question.
 
 ## 🚦 Guard: space out your messages
 
@@ -209,6 +216,41 @@ When the number has written to all the new people it can today, the answer is
 
 Send your own `Id` if your app retries: the same `Id` twice is one message.
 
+In TypeScript, every send tells you whether it waits:
+
+```typescript
+const sent = await client.chat.sendText({ Phone: "5491155554444", Body: "Hi" });
+
+if (sent.queued) console.log("It is waiting. Don't send it again.");
+```
+
+`client.guard` has the rest:
+
+```typescript
+await client.guard.number(); // can it send now? how many people did it write to today?
+await client.guard.messages("queued"); // what waits, the next to leave first
+await client.guard.message(sent.Id); // what became of one message
+await client.guard.cancel(sent.Id); // take it out of the queue
+```
+
+It also sends and checks login codes (`sendCode`, `checkCode`), sets where the
+number's events go (`setWebhook`, `getWebhook`, `deleteWebhook`) and gets the
+file of a message (`media`).
+
+When the guard says no, the call throws a `WuzapiError`. `guardRefusal` reads
+the reason and how many seconds to wait:
+
+```typescript
+import { guardRefusal } from "wuzapi";
+
+try {
+  await client.guard.sendCode({ Phone: "5491155554444" });
+} catch (error) {
+  const refusal = guardRefusal(error); // { Code: "code_just_sent", RetryAfter: 40 }
+  if (!refusal) throw error;
+}
+```
+
 ### Send without waiting
 
 For a login code someone is waiting for:
@@ -222,6 +264,34 @@ await client.chat.sendText(
 
 Without this client, send the header `X-Guard: now`. The daily limit still
 counts.
+
+### Let an AI agent use the number
+
+The guard is also an MCP server, the kind of address an AI agent can use tools
+from. In Claude Code:
+
+```bash
+claude mcp add --transport http whatsapp http://localhost:8090/guard/mcp \
+  --header "token: your-user-token"
+```
+
+Any other client that speaks MCP over HTTP takes the same address and header.
+The agent gets the one number the token belongs to. It can send, read chats, find
+people by name, see and cancel what waits, send and check login codes, and set
+the webhook.
+
+What the agent sends follows the same rules as your app. A message that waits
+says so, with the time it should leave. At most 30 messages an hour leave without
+waiting, so an agent that someone tricks can't write to everyone.
+
+To read chats, WuzAPI has to save them. This keeps the last 100 messages of each
+chat:
+
+```typescript
+await client.session.setHistoryCount(100);
+```
+
+The token is a password: whoever has it can read those chats and send as you.
 
 ### Options
 
@@ -1121,6 +1191,38 @@ const health = await client.system.getHealth();
 console.log("Status:", health.status);
 console.log("Memory usage:", health.memory_stats);
 console.log("Active connections:", health.active_connections);
+```
+
+</details>
+
+<details>
+<summary><strong>🚦 Guard Module</strong> - The guard's own routes</summary>
+
+These need `apiUrl` to be the [guard](#-guard-space-out-your-messages). WuzAPI alone answers them with a 404.
+
+```typescript
+// The number: its phone, whether it can send now, today's count
+const number = await client.guard.number();
+
+// Before you link a phone: how long it has used WhatsApp
+await client.guard.updateNumber({ Age: "new" }); // "new", "weeks" or "established"
+
+// Messages
+const waiting = await client.guard.messages("queued");
+const message = await client.guard.message("message-id");
+await client.guard.cancel("message-id");
+
+// Login codes
+const { ExpiresIn } = await client.guard.sendCode({ Phone: "5491155554444" });
+await client.guard.checkCode("5491155554444", "123456"); // throws when the code is wrong
+
+// Where this number's events go
+const { Secret } = await client.guard.setWebhook({ Url: "https://example.com/whatsapp" });
+const webhook = await client.guard.getWebhook(); // null when there is none
+await client.guard.deleteWebhook();
+
+// The file of a message, as base64
+const { Base64, MimeType } = await client.guard.media("message-id");
 ```
 
 </details>
