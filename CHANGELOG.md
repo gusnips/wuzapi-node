@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-24
+
 ### Added
 
 - **Backup number**: when a number is offline, restricted or was never linked, its messages leave from another number you pick. An app with no phone of its own can send
