@@ -1390,6 +1390,22 @@ await check("the pause between two tries grows, then settles", () => {
   assert.equal(retryMs(15 * MINUTE), 15 * MINUTE);
 });
 
+// One app never reads or reaches past another
+
+await check("the list of chats has the caller's own chats only", async () => {
+  gateway.chats = ["551184444444@s.whatsapp.net"];
+  const mine = { u1: [{ chat_jid: "551184444444@s.whatsapp.net" }] };
+  for (const path of [
+    "/chat/history?chat_jid=index",
+    "/chat/%68istory?chat_jid=index",
+    "/chat/history?chat_jid=ind%65x&limit=5",
+    "/chat/history?chat_jid=x&chat_jid=index",
+  ])
+    assert.deepEqual((await ask(path, { token: "t1" })).data, mine, path);
+  assert.equal((await ask("/chat/history?chat_jid=index", { token: "wrong" })).status, 401);
+  assert.equal((await ask("/chat/history?chat_jid=index", {})).status, 401);
+});
+
 await check("another spelling of a send route is still a send", async () => {
   await send("5511911111111");
   for (const path of ["/chat/%73end/text", "/chat/send/%74ext"]) {

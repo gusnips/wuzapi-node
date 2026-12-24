@@ -501,6 +501,8 @@ export class Guard {
         return await this.send(request, url);
       }
       if (method === "POST" && path === "/user/check") return await this.check(request, url);
+      if (path === "/chat/history" && url.searchParams.getAll("chat_jid").includes("index"))
+        return await this.chats(request, url);
       const response = await this.forward(request, url, request.body);
       const [, removed] = /^\/admin\/users\/([^/]+)(\/full)?$/.exec(path) ?? [];
       if (removed && method === "DELETE" && response.ok) this.removed(removed);
@@ -743,6 +745,21 @@ export class Guard {
     }
     const response = await this.forward(request, url, request.body, route?.token);
     return route ? signed(response, route.sender.id, route.own.id) : response;
+  }
+
+  /** wuzapi answers with the chats of every user it has. An app only gets its own. */
+  private async chats(request: Request, url: URL): Promise<Response> {
+    let id: string | undefined;
+    try {
+      id = (await this.senderOf(tokenOf(request, url)))?.id;
+    } catch {
+      return cantReach();
+    }
+    if (!id) return answer(401, "unauthorized");
+    const response = await this.forward(request, url, request.body);
+    if (!response.ok) return response;
+    const everyone = object(parseObject(await response.text())?.data);
+    return answer(200, { [id]: list(everyone[id]) });
   }
 
   private removed(id: string): void {
