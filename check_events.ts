@@ -513,7 +513,8 @@ await check("an app registers once, sees its secret once, and can change it", as
     { Url: "http://a:b@127.0.0.1" },
   ])
     assert.equal((await ask("PUT", body)).code, 400, JSON.stringify(body));
-  assert.equal((await ask("DELETE")).code, 200);
+  assert.deepEqual((await ask("DELETE")).data, { Deleted: true });
+  assert.deepEqual((await ask("DELETE")).data, { Deleted: false });
   await says("A1");
   assert.equal(app.got.length, 0);
   assert.equal(await webhooks.handle(new Request("http://guard/guard/other"), "/other"), null);
@@ -989,11 +990,9 @@ await check("a file comes by the message's id, for the number that got it", asyn
   );
   wuzapi.file = handsOver("aGVsbG8=");
   assert.deepEqual((await getFile("F1")).data, {
-    Id: "F1",
-    MimeType: "application/pdf",
+    Mimetype: "application/pdf",
     FileName: "offer.pdf",
-    Bytes: 5,
-    Base64: "aGVsbG8=",
+    Data: "data:application/pdf;base64,aGVsbG8=",
   });
   assert.deepEqual(wuzapi.calls, [
     {
@@ -1024,13 +1023,13 @@ await check("a file that can't come says why", async () => {
   wuzapi.file = says500("failed to download document download failed with status code 410");
   partly(await getFile("F1"), { code: 410, data: { Code: "gone" } });
   wuzapi.file = says500("no session");
-  partly(await getFile("F1"), { code: 503, data: { Code: "offline" } });
+  partly(await getFile("F1"), { code: 503, data: { Code: "unavailable" } });
   wuzapi.file = says500("something odd");
-  partly(await getFile("F1"), { code: 502, data: { Code: "unavailable" } });
+  partly(await getFile("F1"), { code: 502, data: { Code: "not_fetched" } });
   wuzapi.file = (): never => {
     throw new Error("socket closed");
   };
-  partly(await getFile("F1"), { code: 502, data: { Code: "unavailable" } });
+  partly(await getFile("F1"), { code: 502, data: { Code: "not_fetched" } });
   // The sender said 48 KB.
   wuzapi.file = handsOver("A".repeat(Math.ceil((MAX_MEDIA_BYTES * 4) / 3) + 8192));
   partly(await getFile("F1"), { code: 413, data: { Code: "too_large" } });
@@ -1041,6 +1040,40 @@ await check("a file that can't come says why", async () => {
   wuzapi.calls.length = 0;
   partly(await getFile("F2"), { code: 413 });
   assert.equal(wuzapi.calls.length, 0);
+});
+
+await check("a file whose sender gave no usable type still comes", async () => {
+  const { mimetype: _, ...bare } = PDF;
+  await post(messageEvent({ ID: "F1" }, { documentMessage: bare }));
+  await post(messageEvent({ ID: "F2" }, { documentMessage: { ...PDF, mimetype: "a/b/c" } }));
+  wuzapi.file = handsOver("aGVsbG8=");
+  wuzapi.calls.length = 0;
+  for (const id of ["F1", "F2"])
+    partly(await getFile(id), { code: 200, data: { Mimetype: "application/octet-stream" } });
+  // wuzapi crashes on a type without exactly one slash.
+  const asked = wuzapi.calls.map(({ body }) => body?.Mimetype);
+  assert.deepEqual(asked, ["application/octet-stream", "application/octet-stream"]);
+});
+
+await check("a user that is gone leaves nothing behind", async () => {
+  await register("/a");
+  await register("/b", "t2");
+  app.answers = { "/a": { status: 503 }, "/b": { status: 503 } };
+  for (const user of ["u1", "u2"]) {
+    await post(messageEvent({ ID: "F1", SenderAlt: LID }, { documentMessage: PDF }), user);
+  }
+  const tables = ["webhooks", "webhook_events", "webhook_numbers", "webhook_lids", "media"];
+  const owners = (): unknown =>
+    tables.map((table) => {
+      const rows = db.prepare(`SELECT DISTINCT number_id AS id FROM ${table} ORDER BY id`).all();
+      return rows.map(({ id }) => id);
+    });
+  assert.deepEqual(owners(), Array(5).fill(["u1", "u2"]));
+  webhooks.forget("u1");
+  media.forget("u1");
+  await later(MINUTE);
+  assert.deepEqual(owners(), Array(5).fill(["u2"]));
+  assert.equal(app.on("/a").length, 1);
 });
 
 await check("files people sent while the number was unpaired come with the sync", async () => {
