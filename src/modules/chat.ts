@@ -34,6 +34,20 @@ import {
 } from "../types/chat.js";
 
 export class ChatModule extends BaseClient {
+  /** Every send answers the same way, whether WuzAPI took it or the guard put it in the queue. */
+  private async send(
+    endpoint: string,
+    request: unknown,
+    options?: RequestOptions,
+  ): Promise<SendMessageResponse> {
+    const sent = await this.post<Omit<SendMessageResponse, "queued">>(
+      endpoint,
+      request,
+      options,
+    );
+    return { ...sent, queued: sent.Details === "Queued" };
+  }
+
   /**
    * Send a text message
    */
@@ -41,7 +55,7 @@ export class ChatModule extends BaseClient {
     request: SendTextRequest,
     options?: RequestOptions,
   ): Promise<SendMessageResponse> {
-    return this.post<SendMessageResponse>("/chat/send/text", request, options);
+    return this.send("/chat/send/text", request, options);
   }
 
   /**
@@ -51,11 +65,7 @@ export class ChatModule extends BaseClient {
     request: SendTemplateRequest,
     options?: RequestOptions,
   ): Promise<SendMessageResponse> {
-    return this.post<SendMessageResponse>(
-      "/chat/send/template",
-      request,
-      options,
-    );
+    return this.send("/chat/send/template", request, options);
   }
 
   /**
@@ -65,7 +75,7 @@ export class ChatModule extends BaseClient {
     request: SendAudioRequest,
     options?: RequestOptions,
   ): Promise<SendMessageResponse> {
-    return this.post<SendMessageResponse>("/chat/send/audio", request, options);
+    return this.send("/chat/send/audio", request, options);
   }
 
   /**
@@ -75,7 +85,7 @@ export class ChatModule extends BaseClient {
     request: SendImageRequest,
     options?: RequestOptions,
   ): Promise<SendMessageResponse> {
-    return this.post<SendMessageResponse>("/chat/send/image", request, options);
+    return this.send("/chat/send/image", request, options);
   }
 
   /**
@@ -85,11 +95,7 @@ export class ChatModule extends BaseClient {
     request: SendDocumentRequest,
     options?: RequestOptions,
   ): Promise<SendMessageResponse> {
-    return this.post<SendMessageResponse>(
-      "/chat/send/document",
-      request,
-      options,
-    );
+    return this.send("/chat/send/document", request, options);
   }
 
   /**
@@ -99,7 +105,7 @@ export class ChatModule extends BaseClient {
     request: SendVideoRequest,
     options?: RequestOptions,
   ): Promise<SendMessageResponse> {
-    return this.post<SendMessageResponse>("/chat/send/video", request, options);
+    return this.send("/chat/send/video", request, options);
   }
 
   /**
@@ -109,11 +115,7 @@ export class ChatModule extends BaseClient {
     request: SendStickerRequest,
     options?: RequestOptions,
   ): Promise<SendMessageResponse> {
-    return this.post<SendMessageResponse>(
-      "/chat/send/sticker",
-      request,
-      options,
-    );
+    return this.send("/chat/send/sticker", request, options);
   }
 
   /**
@@ -123,11 +125,7 @@ export class ChatModule extends BaseClient {
     request: SendLocationRequest,
     options?: RequestOptions,
   ): Promise<SendMessageResponse> {
-    return this.post<SendMessageResponse>(
-      "/chat/send/location",
-      request,
-      options,
-    );
+    return this.send("/chat/send/location", request, options);
   }
 
   /**
@@ -137,11 +135,7 @@ export class ChatModule extends BaseClient {
     request: SendContactRequest,
     options?: RequestOptions,
   ): Promise<SendMessageResponse> {
-    return this.post<SendMessageResponse>(
-      "/chat/send/contact",
-      request,
-      options,
-    );
+    return this.send("/chat/send/contact", request, options);
   }
 
   /**
@@ -171,7 +165,7 @@ export class ChatModule extends BaseClient {
     request: ReactRequest,
     options?: RequestOptions,
   ): Promise<SendMessageResponse> {
-    return this.post<SendMessageResponse>("/chat/react", request, options);
+    return this.send("/chat/react", request, options);
   }
 
   /**
@@ -261,11 +255,7 @@ export class ChatModule extends BaseClient {
     request: SendButtonsRequest,
     options?: RequestOptions,
   ): Promise<SendMessageResponse> {
-    return this.post<SendMessageResponse>(
-      "/chat/send/buttons",
-      request,
-      options,
-    );
+    return this.send("/chat/send/buttons", request, options);
   }
 
   /**
@@ -290,7 +280,7 @@ export class ChatModule extends BaseClient {
       FooterText: footerText,
       Id: id,
     };
-    return this.post<SendMessageResponse>("/chat/send/list", request, options);
+    return this.send("/chat/send/list", request, options);
   }
 
   /**
@@ -309,11 +299,7 @@ export class ChatModule extends BaseClient {
       Options: options,
       Id: id,
     };
-    return this.post<SendMessageResponse>(
-      "/chat/send/poll",
-      request,
-      requestOptions,
-    );
+    return this.send("/chat/send/poll", request, requestOptions);
   }
 
   /**
@@ -330,7 +316,7 @@ export class ChatModule extends BaseClient {
       Phone: phone,
       Body: newBody,
     };
-    return this.post<SendMessageResponse>("/chat/send/edit", request, options);
+    return this.send("/chat/send/edit", request, options);
   }
 
   /**

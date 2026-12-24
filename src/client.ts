@@ -100,7 +100,7 @@ export class BaseClient {
   }
 
   protected async request<T>(
-    method: "GET" | "POST" | "DELETE" | "PUT",
+    method: "GET" | "POST" | "DELETE" | "PUT" | "PATCH",
     endpoint: string,
     data?: unknown,
     options?: RequestOptions,
@@ -159,6 +159,14 @@ export class BaseClient {
     options?: RequestOptions,
   ): Promise<T> {
     return this.request<T>("PUT", endpoint, data, options);
+  }
+
+  protected async patch<T>(
+    endpoint: string,
+    data?: unknown,
+    options?: RequestOptions,
+  ): Promise<T> {
+    return this.request<T>("PATCH", endpoint, data, options);
   }
 
   protected async delete<T>(

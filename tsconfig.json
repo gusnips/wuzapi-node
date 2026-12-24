@@ -29,6 +29,8 @@
     "vite.config.ts",
     "vite.panel.config.ts",
     "check_guard.ts",
+    "check_mcp.ts",
+    "check_pairing.ts",
     "check_response_handling.ts"
   ]
 }

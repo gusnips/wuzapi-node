@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The guard is an MCP server at `/guard/mcp`, so an AI agent can use one number: send, read chats, find people by name, see and cancel what waits, send and check login codes, and set the webhook. What it sends follows the guard's rules
+- `client.guard`: one method for each of the guard's own routes. `guardRefusal(error)` says why the guard said no, and how long to wait
+- Every send answers `queued`: true when the guard is holding the message
+- `Pairing` knows a `restricted` number. It links again only with `recovered: true`, after its owner checks the phone. It also tells the guard the phone's `age`. `WhatsAppNumber` no longer needs `askAge={false}` behind the guard
+
+### Fixed
+
+- `Pairing.unlink()` failed when the phone had already removed the link, so the number could never take another phone. It now finds out whether a phone is still linked, and logs it out if there is one
+
 ## [1.15.1] - 2026-12-24
 
 ### Fixed

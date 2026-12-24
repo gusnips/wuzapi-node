@@ -1,5 +1,6 @@
 import { WuzapiError } from "./client.js";
 import type { RequestOptions } from "./types/common.js";
+import type { GuardNumber, NumberAge } from "./types/guard.js";
 import type { WuzapiClient } from "./wuzapi-client.js";
 
 /** WhatsApp gives a session six codes: the first lasts 60 s, the other five 20 s each. */
@@ -19,6 +20,9 @@ const CODE_WINDOW_MS = 30 * 60_000;
 const MAX_CODES = 3;
 const CODE_GAP_MS = 60_000;
 const REFUSED_GAP_MS = 5 * 60_000;
+/** How long an old link has to come back up, when it needs a connection to be removed. */
+const REOPEN_MS = 10_000;
+const REOPEN_LOOK_MS = 1000;
 
 export type PairingState =
   | { state: "connected"; phone: string }
@@ -30,10 +34,20 @@ export type PairingState =
       secondsLeft: number;
     };
 
+/** What the person said before linking. Only the guard uses it: WuzAPI alone has no such rules. */
+export interface PairingStart {
+  /** How long the phone has used WhatsApp. A newer one may write to fewer new people a day. */
+  age?: NumberAge;
+  /** They checked, and WhatsApp works on the phone. A `restricted` number links again only then. */
+  recovered?: boolean;
+}
+
+type ReadOptions = RequestOptions & PairingStart;
+
 /** What a pairing screen asks. `WhatsAppNumber` from `@whatsapi.sh/react` sends exactly these. */
 export type PairingRequest =
   | { action: "status" }
-  | { action: "pair" }
+  | ({ action: "pair" } & PairingStart)
   | { action: "code"; phone: string }
   | { action: "unlink" };
 
@@ -42,6 +56,7 @@ export type PairingRequest =
  * - `setup`: WuzAPI doesn't take the token.
  * - `phone`: that is not a full phone number, with its country code.
  * - `wait`: too many linking codes. `retryAfter` says how many seconds to wait.
+ * - `restricted`: WhatsApp stopped the number. Its owner has to check WhatsApp on the phone first.
  * - `busy`: the last session is still closing, or the first QR code isn't here yet.
  * - `unavailable`: WuzAPI didn't answer.
  */
@@ -52,12 +67,13 @@ export type PairingAnswer =
   | Refusal;
 
 interface LinkedNumber {
-  status: "none" | "connected" | "disconnected";
+  /** Only the guard knows about `restricted`. */
+  status: "none" | "connected" | "disconnected" | "restricted";
   phone: string | null;
 }
 
 interface Refusal {
-  problem: "setup" | "phone" | "wait" | "busy" | "unavailable";
+  problem: "setup" | "phone" | "wait" | "restricted" | "busy" | "unavailable";
   retryAfter?: number;
 }
 
@@ -67,9 +83,11 @@ export class PairingError extends Error {
      * - `phone`: that is not a full phone number, with its country code.
      * - `not-ready`: a linking code needs the first QR code, which is not here yet.
      * - `wait`: too many linking codes. `retryAfter` says how many seconds to wait.
+     * - `restricted`: WhatsApp stopped the number. Read again with `recovered: true` once its owner
+     *   sees that WhatsApp works on the phone.
      * - `stuck`: wuzapi keeps an old session open. Try again in a minute.
      */
-    readonly reason: "phone" | "not-ready" | "wait" | "stuck",
+    readonly reason: "phone" | "not-ready" | "wait" | "restricted" | "stuck",
     message: string,
     readonly retryAfter?: number
   ) {
@@ -90,6 +108,8 @@ interface Session {
   /** When wuzapi last showed it running. */
   seenAt: number;
   restarts: number;
+  /** The age the guard was told for this phone. */
+  age?: NumberAge;
 }
 
 interface Codes {
@@ -130,8 +150,10 @@ export class Pairing {
       switch (request.action) {
         case "status":
           return { number: await this.number(options) };
-        case "pair":
-          return { pairing: await this.read(options) };
+        case "pair": {
+          const { age, recovered } = request;
+          return { pairing: await this.read({ ...options, age, recovered }) };
+        }
         case "code":
           return await this.code(request.phone, options);
         case "unlink":
@@ -144,7 +166,7 @@ export class Pairing {
   }
 
   /** What the screen should show now. Opens a session when there is none. */
-  read(options?: RequestOptions): Promise<PairingState> {
+  read(options?: ReadOptions): Promise<PairingState> {
     return this.inTurn(options, () => this.look(options));
   }
 
@@ -156,15 +178,62 @@ export class Pairing {
   /** Logs the phone out, so another one can be linked. */
   unlink(options?: RequestOptions): Promise<void> {
     return this.inTurn(options, async () => {
-      await this.client.session.logout(options);
-      this.sessions.delete(keyOf(options));
+      try {
+        await this.client.session.logout(options);
+        this.sessions.delete(keyOf(options));
+      } catch (error) {
+        const closed = error instanceof WuzapiError && /no session/i.test(error.message);
+        if (!closed || !(await this.unlinkClosed(options))) throw error;
+      }
     });
   }
 
+  /**
+   * wuzapi has no session open, and that alone doesn't say whether the phone is still linked: it
+   * may have removed the link, or the session just stopped. Opening one tells. False when the phone
+   * is linked and doesn't come back in time to be logged out.
+   */
+  private async unlinkClosed(options?: RequestOptions): Promise<boolean> {
+    const key = keyOf(options);
+    this.sessions.delete(key);
+    const startedAt = this.now();
+    await this.client.session.connect({ Subscribe: this.events, Immediate: true }, options);
+    while (this.now() - startedAt < REOPEN_MS) {
+      const { connected, loggedIn } = await this.client.session.getStatus(options);
+      if (connected && loggedIn) {
+        await this.client.session.logout(options);
+        return true;
+      }
+      // WhatsApp gives a code only when no phone is linked. The screen can use it right away.
+      if (connected && (await this.qrCode(options))) {
+        this.open(key, startedAt);
+        return true;
+      }
+      await new Promise((done) => globalThis.setTimeout(done, REOPEN_LOOK_MS));
+    }
+    return false;
+  }
+
   private async number(options?: RequestOptions): Promise<LinkedNumber> {
+    // A backup can send for a number with no phone. This screen links the number's own.
+    const guarded = await this.guarded(options);
+    if (guarded) return { status: guarded.Status, phone: guarded.Phone };
     const { connected, loggedIn, jid } = await this.client.session.getStatus(options);
     if (!jid) return { status: "none", phone: null };
     return { status: connected && loggedIn ? "connected" : "disconnected", phone: phoneOf(jid) };
+  }
+
+  /** What the guard knows about the number. Null when WuzAPI answers directly. */
+  private guarded(options?: RequestOptions): Promise<GuardNumber | null> {
+    return this.client.guard.number(options).catch(withoutGuard);
+  }
+
+  /** Before the scan: from then on, the guard counts the new people this phone writes to. */
+  private async tellAge(session: Session, options?: ReadOptions): Promise<void> {
+    const age = options?.age;
+    if (!age || age === session.age) return;
+    await this.client.guard.updateNumber({ Age: age }, options).catch(withoutGuard);
+    session.age = age;
   }
 
   /** One call at a time per number: two open tabs must not open two sessions. */
@@ -175,7 +244,7 @@ export class Pairing {
     return turn;
   }
 
-  private async look(options?: RequestOptions): Promise<PairingState> {
+  private async look(options?: ReadOptions): Promise<PairingState> {
     const key = keyOf(options);
     const { connected, loggedIn, jid } = await this.client.session.getStatus(options);
     if (connected && loggedIn) {
@@ -188,9 +257,11 @@ export class Pairing {
     if (connected) {
       const session = known ?? this.open(key, now);
       session.seenAt = now;
+      await this.tellAge(session, options);
       return this.showing(session, await this.qrCode(options));
     }
     if (known && now - known.seenAt < GRACE_MS) return this.showing(known);
+    await this.refuseRestricted(known, options);
 
     try {
       await this.client.session.connect({ Subscribe: this.events, Immediate: true }, options);
@@ -200,7 +271,25 @@ export class Pairing {
       // It opened between the two calls, so there is one to show.
       if (!/already connected/i.test(reason)) throw error;
     }
-    return this.showing(this.open(key, now));
+    const session = this.open(key, now);
+    await this.tellAge(session, options);
+    return this.showing(session);
+  }
+
+  /**
+   * Linking a number that WhatsApp just stopped can make it worse, so its owner has to say that it
+   * works again. That counts once: a number that stops again while it links needs another look.
+   */
+  private async refuseRestricted(known?: Session, options?: ReadOptions): Promise<void> {
+    const guarded = await this.guarded(options);
+    if (guarded?.Status !== "restricted") return;
+    // An age comes only with another phone, and WhatsApp stopped the old one.
+    if (!known && (options?.recovered || options?.age)) return;
+    this.sessions.delete(keyOf(options));
+    throw new PairingError(
+      "restricted",
+      "WhatsApp stopped this number. Open WhatsApp on the phone and check that it works first."
+    );
   }
 
   /** wuzapi still holds an old session, often of a phone that is gone. End it, and open on the next read. */
@@ -293,24 +382,34 @@ export class Pairing {
   }
 }
 
+const AGES: readonly NumberAge[] = ["new", "weeks", "established"];
+
 const keyOf = (options?: RequestOptions): string => options?.token ?? "";
 
 const phoneOf = (jid: string): string => jid.replace(/[:.@].*$/, "");
 
+/** WuzAPI alone, or an older guard, doesn't have the route. */
+function withoutGuard(error: unknown): null {
+  if (error instanceof WuzapiError && (error.code === 404 || error.code === 405)) return null;
+  throw error;
+}
+
 function parse(body: unknown): PairingRequest {
-  const { action, phone } = (typeof body === "object" && body !== null ? body : {}) as Record<
-    string,
-    unknown
-  >;
-  if (action === "status" || action === "pair" || action === "unlink") return { action };
+  const { action, age, phone, recovered } = (
+    typeof body === "object" && body !== null ? body : {}
+  ) as Record<string, unknown>;
+  if (action === "status" || action === "unlink") return { action };
+  if (action === "pair")
+    return { action, age: AGES.find((known) => known === age), recovered: recovered === true };
   if (action === "code" && typeof phone === "string") return { action, phone };
   throw new TypeError("Pairing.handle: not a request from the pairing screen");
 }
 
 function problemOf(error: unknown): Refusal {
   if (error instanceof PairingError) {
-    if (error.reason === "phone") return { problem: "phone" };
-    if (error.reason === "wait") return { problem: "wait", retryAfter: error.retryAfter };
+    const { reason, retryAfter } = error;
+    if (reason === "phone" || reason === "restricted") return { problem: reason };
+    if (reason === "wait") return { problem: "wait", retryAfter };
     return { problem: "busy" };
   }
   if (error instanceof WuzapiError)
