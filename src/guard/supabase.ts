@@ -144,7 +144,11 @@ export function createSupabase(
   },
   /** For tests: the pause that ends the 4 seconds. */
   sleep: (ms: number) => Promise<unknown> = (ms) => wait(ms, undefined, { ref: false })
-): (request: Request, path: string) => Promise<Response | null> {
+): {
+  handle(request: Request, path: string): Promise<Response | null>;
+  /** The user is gone from wuzapi, and so is its hook, which holds the user's token. */
+  forget(userId: string): void;
+} {
   const { db } = host;
   db.exec(SCHEMA);
 
@@ -206,14 +210,18 @@ export function createSupabase(
     return done(hook && view(request, hook));
   }
 
+  /** False when the number had no hook. */
+  function drop(numberId: string): boolean {
+    const hook = hookWhere("number_id", numberId);
+    if (!hook) return false;
+    db.prepare("DELETE FROM supabase_sends WHERE hook_id = ?").run(hook.id);
+    db.prepare("DELETE FROM supabase_hooks WHERE id = ?").run(hook.id);
+    return true;
+  }
+
   async function remove(request: Request): Promise<Response> {
     const { id } = await callerOf(host, request);
-    const hook = hookWhere("number_id", id);
-    if (hook) {
-      db.prepare("DELETE FROM supabase_sends WHERE hook_id = ?").run(hook.id);
-      db.prepare("DELETE FROM supabase_hooks WHERE id = ?").run(hook.id);
-    }
-    return done({ Deleted: hook !== null });
+    return done({ Deleted: drop(id) });
   }
 
   /** One call from GoTrue. */
@@ -281,7 +289,7 @@ export function createSupabase(
     return done({ Ready: await host.canSend(hook.token).catch(() => false) });
   }
 
-  return async (request, path) => {
+  async function handle(request: Request, path: string): Promise<Response | null> {
     const { method } = request;
     if (path === "/supabase") {
       if (method === "PUT") return answering(() => save(request));
@@ -297,5 +305,12 @@ export function createSupabase(
     response.headers.set("access-control-allow-origin", "*");
     response.headers.set("cache-control", `public, max-age=${STATUS_MAX_AGE_SECONDS}`);
     return response;
+  }
+
+  return {
+    handle,
+    forget(userId) {
+      drop(userId);
+    },
   };
 }

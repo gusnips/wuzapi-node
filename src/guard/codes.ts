@@ -154,12 +154,17 @@ export async function deliver(
     return { id: text(Id), from: response.headers.get("x-guard-from") };
   }
   const reason = error ?? "";
-  if (response.status === 429)
-    throw new Refused("daily_limit", reason, Number(response.headers.get("retry-after")) || undefined);
+  const retryAfter = Number(response.headers.get("retry-after")) || undefined;
+  if (response.status === 429) throw new Refused("daily_limit", reason, retryAfter);
   if (response.status === 401) throw new Refused("unauthorized", reason);
-  // 502 is the guard's own answer for a wuzapi it can't reach.
-  if (offline || response.status === 502)
-    throw new Refused("unavailable", "No WhatsApp number can send right now. Check it at /guard.");
+  // The guard's own answers: 502 when it can't reach wuzapi, and 503 while WhatsApp
+  // lets the number write only to people who wrote to it.
+  if (offline || response.status === 502 || response.status === 503)
+    throw new Refused(
+      "unavailable",
+      "No WhatsApp number can send right now. Check it at /guard.",
+      retryAfter
+    );
   if (/no LID found/i.test(reason))
     throw new Refused("not_on_whatsapp", "This phone number is not on WhatsApp.");
   throw new Refused("not_sent", `The code was not sent: ${reason}`);
@@ -191,9 +196,11 @@ const sameHash = (a: string, b: string): boolean => {
  * `POST /guard/codes` and `POST /guard/codes/check`. `path` is what comes after
  * `/guard`. Null when the request is for somebody else.
  */
-export function createCodes(
-  host: GuardHost
-): (request: Request, path: string) => Promise<Response | null> {
+export function createCodes(host: GuardHost): {
+  handle(request: Request, path: string): Promise<Response | null>;
+  /** The user is gone from wuzapi, and so are its codes. */
+  forget(userId: string): void;
+} {
   const { db } = host;
   db.exec(SCHEMA);
 
@@ -306,10 +313,15 @@ export function createCodes(
     return done({ Phone: text(row.phone), Valid: true });
   }
 
-  return async (request, path) => {
-    if (request.method !== "POST") return null;
-    if (path === "/codes") return answering(() => send(request));
-    if (path === "/codes/check") return answering(() => check(request));
-    return null;
+  return {
+    async handle(request, path) {
+      if (request.method !== "POST") return null;
+      if (path === "/codes") return answering(() => send(request));
+      if (path === "/codes/check") return answering(() => check(request));
+      return null;
+    },
+    forget(userId) {
+      db.prepare("DELETE FROM codes WHERE number_id = ?").run(userId);
+    },
   };
 }
