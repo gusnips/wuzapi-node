@@ -215,8 +215,9 @@ When the number has written to all the new people it can today, the answer is
 `429`, with `Retry-After` in seconds.
 
 Send your own `Id` if your app retries: the same `Id` twice is one message, for 7
-days. It also lets you ask what became of a reply. The guard doesn't keep the
-replies that come without one.
+days. Give each message its own: an `Id` that another message already has is
+refused with `id_taken`. It also lets you ask what became of a reply. The guard
+doesn't keep the replies that come without one.
 
 In TypeScript, every send tells you whether it waits:
 
@@ -263,6 +264,7 @@ A send that fails has a name too, next to WuzAPI's own words:
 | `not_on_whatsapp`  | No. This phone has no WhatsApp                            |
 | `not_sent`         | No. The error says why                                    |
 | `daily_limit`      | No. Wait `RetryAfter` seconds                             |
+| `id_taken`         | No. Another message has this `Id`. Use a new one          |
 | `may_have_arrived` | Nobody knows. Look at the chat before you send it again   |
 
 A call waits for as long as the server takes. To stop waiting, give the client a

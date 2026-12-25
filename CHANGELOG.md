@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-24
+
+### Added
+
+- A `down` notice says when somebody closed the session (`session_closed`). The guard doesn't open that one again, so a person has to. It used to read like a lost connection
+
+### Fixed
+
+- One `Id` on two different messages is refused with `id_taken`. In 1.16.0 the second message didn't leave and the answer said `Sent`, for replies and groups. For other messages it was so since the first version
+
 ## [1.16.0] - 2026-12-24
 
 ### Added
