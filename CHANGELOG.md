@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-25
+
+### Added
+
+- `GET /guard/phone/:lid` and `client.guard.phoneOf(lid)`: the phone behind a LID, when the guard saw the two together. WuzAPI saves the messages a phone brings when it links under the LID alone, so an app that read them couldn't tell whose they were
+
 ## [1.16.1] - 2026-12-24
 
 ### Added

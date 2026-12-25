@@ -1,6 +1,6 @@
 {
   "name": "wuzapi",
-  "version": "1.16.1",
+  "version": "1.17.0",
   "packageManager": "bun@1.4.4",
   "description": "TypeScript client for the WuzAPI WhatsApp API, and a guard that spaces out your messages so WhatsApp is less likely to block your number",
   "main": "./dist/index.js",

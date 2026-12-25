@@ -23,6 +23,7 @@ import {
 } from "../read-event.js";
 import { Refused, answering, bodyOf, callerOf, done } from "./codes.js";
 import { object, parseObject, text } from "./events.js";
+import { phoneForms } from "./policy.js";
 import { BadAddress, findTarget, post } from "./post.js";
 import { refuse } from "./refuse.js";
 import { transaction } from "./transaction.js";
@@ -150,7 +151,10 @@ export interface WebhooksOptions {
 }
 
 export interface Webhooks {
-  /** `PUT|GET|DELETE /guard/webhook`. `path` is what comes after `/guard`. Null when the request is for somebody else. */
+  /**
+   * `PUT|GET|DELETE /guard/webhook` and `GET /guard/phone/:lid`. `path` is what comes after
+   * `/guard`. Null when the request is for somebody else.
+   */
   handle(request: Request, path: string): Promise<Response | null>;
   /**
    * Give it every event wuzapi posts, before the guard itself reacts to it: the event
@@ -166,6 +170,12 @@ export interface Webhooks {
   /** The number is gone from wuzapi. */
   forget(userId: string): void;
 }
+
+/**
+ * `123@lid`, the same with a device (`123:7@lid`), or the digits alone. In a path, `@`
+ * and `:` can come encoded.
+ */
+const LID = /^(\d+)(?:(?::|%3A)\d+)?(?:(?:@|%40)lid)?$/i;
 
 const whole = (value: unknown): number | null => (typeof value === "number" ? value : null);
 const iso = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString());
@@ -233,13 +243,14 @@ export function createWebhooks(host: GuardHost, options: WebhooksOptions = {}): 
   const refOf = (id: string): NumberRef => ({ id, phone: lineOf(id).phone });
 
   /** The phone behind a LID, when an earlier event said which one it is. */
-  function known(id: string, address: string): string {
-    if (!address.endsWith("@lid")) return address;
+  function phoneBehind(id: string, lid: string): string | null {
     const row = db
       .prepare("SELECT phone FROM webhook_lids WHERE number_id = ? AND lid = ?")
-      .get(id, address);
-    return text(row?.phone) || address;
+      .get(id, lid);
+    return text(row?.phone) || null;
   }
+
+  const known = (id: string, address: string): string => phoneBehind(id, address) ?? address;
 
   // The line of events
 
@@ -460,7 +471,31 @@ export function createWebhooks(host: GuardHost, options: WebhooksOptions = {}): 
     }
   }
 
-  // The app's route
+  // The app's routes
+
+  /**
+   * wuzapi files the messages of a pairing sync under the LID alone, so an app that reads
+   * them asks here whose they are.
+   */
+  async function showPhone(request: Request, address: string): Promise<Response> {
+    const { id } = await callerOf(host, request);
+    const [, digits] = LID.exec(address) ?? [];
+    if (!digits)
+      throw new Refused("bad_request", "Use a LID, like 123456789@lid, or only its digits.");
+    const lid = `${digits}@lid`;
+    return done({ Lid: lid, Phone: phoneBehind(id, lid) ?? dialedPhone(id, lid) });
+  }
+
+  /**
+   * Core also learns pairs by asking wuzapi. It keeps a short form of the phone, so this
+   * gives the one people dial.
+   */
+  function dialedPhone(id: string, lid: string): string | null {
+    const row = db
+      .prepare("SELECT phone FROM aliases WHERE number_id = ? AND lid = ?")
+      .get(id, lid);
+    return phoneForms(text(row?.phone)).at(-1) ?? null;
+  }
 
   const view = (id: string, hook: Hook): Record<string, unknown> => ({
     Url: hook.url,
@@ -559,6 +594,11 @@ export function createWebhooks(host: GuardHost, options: WebhooksOptions = {}): 
 
   return {
     async handle(request, path) {
+      const [, address] = /^\/phone\/([^/]+)$/.exec(path) ?? [];
+      if (address) {
+        if (request.method !== "GET") return refuse("bad_method", "Use GET.");
+        return answering(() => showPhone(request, address));
+      }
       if (path !== "/webhook") return null;
       const route = routes[request.method];
       return route
