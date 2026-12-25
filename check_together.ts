@@ -185,6 +185,36 @@ await check("an app with no phone sends through its backup, and hears about it",
   assert.equal(mine.data.Valid, true);
 });
 
+await check("an app learns whose a LID is, from what its own number saw", async () => {
+  const phoneOf = async (address: string, token = "t1"): Promise<unknown> => {
+    const { status, data } = await ask(`/guard/phone/${address}`, { token });
+    assert.equal(status, 200);
+    assert.equal(data.Lid, "777@lid");
+    return data.Phone;
+  };
+  assert.equal(await phoneOf("777@lid"), null);
+  const Info = {
+    ID: "L1",
+    Chat: "777@lid",
+    Sender: "777@lid",
+    SenderAlt: "5511987654321@s.whatsapp.net",
+    Timestamp: new Date(now).toISOString(),
+  };
+  await event("Message", { Info, Message: { conversation: "Hi" } });
+  for (const address of ["777@lid", "777%40lid", "777%3A7%40lid", "777"])
+    assert.equal(await phoneOf(address), "5511987654321", address);
+  // u2 sends through u1, and still hears nothing of what u1 saw.
+  assert.equal(await phoneOf("777@lid", "t2"), null);
+
+  // Core knows some pairs that no event brought, in its short form.
+  guard.host.db.exec("DELETE FROM webhook_lids");
+  assert.equal(await phoneOf("777@lid"), "5511987654321");
+
+  assert.equal((await ask("/guard/phone/5511987654321@s.whatsapp.net")).data.Code, "bad_request");
+  assert.equal((await ask("/guard/phone/777@lid", { token: "wrong" })).status, 401);
+  assert.equal((await ask("/guard/phone/777@lid", { method: "POST" })).status, 405);
+});
+
 await check("a lock is one story for the app, the operator and the codes", async () => {
   await heard();
   const ends = String(Math.floor(now / 1000) + 6 * 3600);

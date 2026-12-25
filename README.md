@@ -370,6 +370,18 @@ The WuzAPI user must be subscribed to `All`, or at least to `Message`,
 `HistorySync`. To get a file someone sent, ask with the message's id, for up to 30
 days: `client.guard.media(event.data.id)`.
 
+WhatsApp gives some people a private id, the LID, in place of their phone. The
+messages a phone brings when you link it are saved with that id alone, so
+`/chat/history` shows `123456789@lid`. Ask the guard whose it is, so the same
+person doesn't become two conversations:
+
+```typescript
+const phone = await client.guard.phoneOf("123456789@lid"); // "5491155554444", or null
+```
+
+It is null when the guard never saw that id and a phone together. Keep the id then:
+you can send to it as it is.
+
 An app on the guard's own machine, such as `http://localhost:3000`, needs
 `--allow-private-webhooks`.
 
@@ -1340,6 +1352,9 @@ await client.guard.deleteSupabaseHook();
 
 // The file of a message, as a data: URI
 const { Data, Mimetype, FileName } = await client.guard.media("message-id");
+
+// The phone behind a LID, or null when the guard never learned it
+const phone = await client.guard.phoneOf("123456789@lid");
 ```
 
 </details>

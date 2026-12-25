@@ -174,6 +174,14 @@ export interface SetGuardSupabaseHookResponse extends GuardSupabaseHook {
   Secret?: string;
 }
 
+/** Whose phone is behind a LID, the private id WhatsApp uses in place of some phones. */
+export interface GuardPhone {
+  /** Always with its `@lid`. */
+  Lid: string;
+  /** Null when this number never saw the two together. */
+  Phone: string | null;
+}
+
 /** The file comes in `Data`, as a `data:` URI. */
 export interface GuardMedia extends DownloadMediaResponse {
   FileName?: string;

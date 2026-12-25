@@ -9,6 +9,7 @@ import type {
   GuardMessage,
   GuardMessageStatus,
   GuardNumber,
+  GuardPhone,
   GuardRefusal,
   GuardSupabaseHook,
   GuardWebhook,
@@ -162,5 +163,17 @@ export class GuardModule extends BaseClient {
    */
   async media(messageId: string, options?: RequestOptions): Promise<GuardMedia> {
     return this.get<GuardMedia>(`/guard/media/${encodeURIComponent(messageId)}`, options);
+  }
+
+  /**
+   * The phone behind a LID such as `123@lid`, which is how some chats and senders come in
+   * `/chat/history`. Null when this number never learned it
+   */
+  async phoneOf(lid: string, options?: RequestOptions): Promise<string | null> {
+    const { Phone } = await this.get<GuardPhone>(
+      `/guard/phone/${encodeURIComponent(lid)}`,
+      options
+    );
+    return Phone;
   }
 }

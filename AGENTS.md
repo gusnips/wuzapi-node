@@ -89,7 +89,7 @@ Note `package.json` maps both `import` and `require` to the same CJS `dist/index
 | `src/guard/host.ts` | What a module gets from the guard (`GuardHost`) and what the guard calls on it (`GuardAddon`) |
 | `src/guard/outcome.ts` | Did the message leave? Reads what WuzAPI answered to a send |
 | `src/guard/codes.ts`, `supabase.ts` | Login codes, and Supabase's Send SMS hook. `codes.ts` also has the refusals every module shares |
-| `src/guard/webhooks.ts`, `post.ts` | Signed events for the app: the line of each number, the retries, and which addresses are allowed |
+| `src/guard/webhooks.ts`, `post.ts` | Signed events for the app: the line of each number, the retries, and which addresses are allowed. Also the phone behind a LID, which it learns from the same events |
 | `src/guard/media.ts` | The file of a message by its id. Keeps the keys for 30 days, never the file |
 | `src/read-event.ts` | WuzAPI's events in one small shape. No `node:` import: the package root exports it |
 | `src/verify-webhook.ts` | Checks the guard's signature, with Web Crypto only |
