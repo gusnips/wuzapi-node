@@ -161,6 +161,7 @@ const ADDED_COLUMNS = [
   ["numbers", "dropped", "INTEGER"],
   ["numbers", "next_age", "TEXT"],
   ["numbers", "locked_until", "INTEGER"],
+  ["numbers", "quiet", "TEXT"],
   ["messages", "asked_by", "TEXT"],
   ["messages", "straight", "INTEGER"],
 ] as const;
@@ -183,7 +184,10 @@ const MESSAGES = `SELECT ${MESSAGE_COLUMNS} FROM messages m
   LEFT JOIN people p ON p.number_id = m.number_id AND p.person = m.person`;
 
 function toNumber(row: Row): NumberRow {
-  const saved = parseSettings(parseObject(text(row.settings) ?? "") ?? {});
+  const saved = parseSettings({
+    ...parseObject(text(row.settings) ?? ""),
+    quiet: parseObject(text(row.quiet) ?? ""),
+  });
   return {
     id: text(row.id) ?? "",
     name: text(row.name) ?? "",
@@ -320,14 +324,14 @@ export class GuardStore {
   }
 
   saveNumber(number: NumberRow): void {
-    // The backup has a column of its own: an older guard throws away settings it doesn't know.
-    const { backup, ...settings } = number.settings;
+    // These two have columns of their own: an older guard throws away settings it doesn't know.
+    const { backup, quiet, ...settings } = number.settings;
     this.db
       .prepare(
         `INSERT OR REPLACE INTO numbers (id, name, token, phone, backup, settings, first_seen_at,
            restricted_at, turn_person, turn_at, free_at, last_event_at, state, state_at, reason,
-           told_at, met, used, dropped, next_age, locked_until)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           told_at, met, used, dropped, next_age, locked_until, quiet)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         number.id,
@@ -350,7 +354,8 @@ export class GuardStore {
         number.used ? 1 : 0,
         number.dropped ? 1 : 0,
         number.nextAge,
-        number.lockedUntil
+        number.lockedUntil,
+        quiet && JSON.stringify(quiet)
       );
   }
 

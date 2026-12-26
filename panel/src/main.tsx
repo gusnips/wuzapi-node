@@ -94,6 +94,33 @@ function PhoneField({ value, onValue }: { value: string; onValue: (value: string
   );
 }
 
+const hourOf = (hour: number): string => `${String(hour).padStart(2, "0")}:00`;
+
+function Hour({
+  label,
+  value,
+  onValue,
+}: {
+  label: string;
+  value: number;
+  onValue: (value: number) => void;
+}): JSX.Element {
+  return (
+    <select
+      class="hour"
+      aria-label={label}
+      value={value}
+      onChange={(event) => onValue(Number(event.currentTarget.value))}
+    >
+      {Array.from({ length: 24 }, (_, hour) => (
+        <option key={hour} value={hour}>
+          {hourOf(hour)}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 /** A whole number. An empty box reads as 0, which no rule accepts. */
 function Amount({
   label,
@@ -425,7 +452,7 @@ function Via({ message, id, numbers }: { message: Message; id: string; numbers: 
 
 /** `sender` is the number itself or its backup, whichever sends right now. */
 function Queue({ number, sender, numbers, admin, refresh }: { number: PhoneNumber; sender: PhoneNumber; numbers: PhoneNumber[]; admin: string; refresh: () => Promise<void> }): JSX.Element {
-  const { minMinutes, maxMinutes, paced } = sender.settings;
+  const { minMinutes, maxMinutes, paced, quiet } = sender.settings;
   const waiting = numbers
     .flatMap((one) => one.waiting)
     .filter((message) => message.numberId === number.id || message.askedBy === number.id)
@@ -443,7 +470,10 @@ function Queue({ number, sender, numbers, admin, refresh }: { number: PhoneNumbe
     <section>
       <h2>{t.queueTitle}</h2>
       {waiting.length === 0 ? (
-        <p class="help">{paced ? t.queueEmpty(minMinutes, maxMinutes) : t.queueOff}</p>
+        <p class="help">
+          {paced ? t.queueEmpty(minMinutes, maxMinutes) : t.queueOff}
+          {quiet && ` ${t.queueQuiet(hourOf(quiet.from), hourOf(quiet.to))}`}
+        </p>
       ) : (
         <ol class="departures">
           {waiting.map((message) => (
@@ -596,6 +626,7 @@ function Rules({ number, admin, refresh }: { number: PhoneNumber; admin: string;
     whole(rules.minMinutes, 1, 720);
     whole(rules.maxMinutes, 1, 720);
     if (rules.minMinutes > rules.maxMinutes) throw new ApiError(400, t.gapError);
+    if (rules.quiet && rules.quiet.from === rules.quiet.to) throw new ApiError(400, t.quietError);
     await call({ admin }, "PATCH", `/guard/api/numbers/${encodeURIComponent(number.id)}`, draft);
     await refresh();
     setDraft({});
@@ -607,6 +638,7 @@ function Rules({ number, admin, refresh }: { number: PhoneNumber; admin: string;
     ["established", t.ageEstablished],
   ] as const;
   const dirty = Object.keys(draft).length > 0;
+  const { quiet } = rules;
   return (
     <section>
       <h2>{t.rulesTitle}</h2>
@@ -687,6 +719,35 @@ function Rules({ number, admin, refresh }: { number: PhoneNumber; admin: string;
           </fieldset>
         ) : (
           <p class="caution">{t.pacedOff}</p>
+        )}
+        <label class="check">
+          <input
+            type="checkbox"
+            checked={quiet !== null}
+            onChange={(event) =>
+              change({ quiet: event.currentTarget.checked ? { from: 21, to: 8 } : null })
+            }
+          />
+          {t.quiet}
+        </label>
+        {quiet && (
+          <fieldset class="nested" aria-label={t.quiet}>
+            <div class="choices">
+              <span aria-hidden="true">{t.from}</span>
+              <Hour
+                label={`${t.quiet}, ${t.from}`}
+                value={quiet.from}
+                onValue={(from) => change({ quiet: { ...quiet, from } })}
+              />
+              <span aria-hidden="true">{t.to}</span>
+              <Hour
+                label={`${t.quiet}, ${t.to}`}
+                value={quiet.to}
+                onValue={(to) => change({ quiet: { ...quiet, to } })}
+              />
+            </div>
+            <p class="help">{t.quietText}</p>
+          </fieldset>
         )}
         <label class="check">
           <input

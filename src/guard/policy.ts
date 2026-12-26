@@ -38,6 +38,12 @@ export const RAMP = [
   { fromDay: 30, perDay: 20 },
 ] as const;
 
+/** Hours of the day, from 0 to 23, on the server's clock. From 21 to 8 is the night. */
+export interface QuietHours {
+  from: number;
+  to: number;
+}
+
 export interface NumberSettings {
   age: NumberAge;
   /** The owner's own daily limit. `null` follows the ramp. */
@@ -49,6 +55,8 @@ export interface NumberSettings {
   maxMinutes: number;
   /** Show "typing..." before a message that waited. */
   typing: boolean;
+  /** Between these hours only replies and urgent messages go out. The rest wait for the end. */
+  quiet: QuietHours | null;
   /**
    * The wuzapi user that sends for this one while it has no connection, under its
    * own queue and limit. A backup's own backup is never used.
@@ -63,6 +71,7 @@ export const DEFAULT_SETTINGS: NumberSettings = {
   minMinutes: 15,
   maxMinutes: 25,
   typing: true,
+  quiet: null,
   backup: null,
 };
 
@@ -154,6 +163,18 @@ export function msToMidnight(now: number): number {
   return date.getTime() - now;
 }
 
+/** When the quiet hours around this moment end. `null` when it is not in them. */
+export function quietEnd(quiet: QuietHours | null, at: number): number | null {
+  if (!quiet) return null;
+  const { from, to } = quiet;
+  const end = new Date(at);
+  const hour = end.getHours();
+  const isQuiet = from < to ? hour >= from && hour < to : hour >= from || hour < to;
+  if (!isQuiet) return null;
+  end.setHours(hour < to ? to : to + 24, 0, 0, 0);
+  return end.getTime();
+}
+
 export const isProxy = (address: string): boolean =>
   /^(http|socks5):\/\//.test(address) && URL.canParse(address);
 
@@ -203,6 +224,20 @@ export function parseSettings(
         if (typeof value !== "boolean") return { error: `${name} must be true or false` };
         settings[name] = value;
         break;
+      case "quiet": {
+        if (value === null) {
+          settings.quiet = null;
+          break;
+        }
+        const { from, to, ...rest }: Record<string, unknown> =
+          typeof value === "object" ? { ...value } : {};
+        if (!whole(from, 0, 23) || !whole(to, 0, 23) || from === to || Object.keys(rest).length)
+          return {
+            error: 'quiet must be null or two different hours from 0 to 23, like {"from":21,"to":8}',
+          };
+        settings.quiet = { from, to };
+        break;
+      }
       case "backup":
         if (value !== null && (typeof value !== "string" || !value))
           return { error: "backup must be the id of another wuzapi user, or null" };
