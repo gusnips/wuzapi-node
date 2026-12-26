@@ -18,6 +18,7 @@ import {
   personKey,
   phoneForms,
   proxyWithSession,
+  quietEnd,
   recommendedPerDay,
   retryMs,
   typingMs,
@@ -1096,6 +1097,47 @@ await check("a backup's daily limit holds for everyone who sends through it", as
   assert.match(over.error, /The backup number already wrote to 2 new people/);
   await wrote("5511933333333@s.whatsapp.net");
   assert.equal((await text("t2", "5511933333333")).status, 429, "a reply to another number is no reply");
+});
+
+await check("in the quiet hours only replies and urgent messages leave", async () => {
+  const at = (day: number, hour: number, minute = 0): number =>
+    new Date(2027, 0, day, hour, minute).getTime();
+  const night = { from: 21, to: 8 };
+  assert.equal(quietEnd(null, at(5, 23)), null);
+  assert.equal(quietEnd(night, at(5, 20, 59)), null);
+  assert.equal(quietEnd(night, at(5, 21)), at(6, 8));
+  assert.equal(quietEnd(night, at(6, 0)), at(6, 8));
+  assert.equal(quietEnd(night, at(6, 8)), null);
+  assert.equal(quietEnd({ from: 12, to: 14 }, at(5, 13)), at(5, 14));
+  assert.equal(quietEnd({ from: 12, to: 14 }, at(5, 14)), null);
+
+  now = at(5, 20, 59);
+  for (const quiet of [{ from: 21, to: 21 }, { from: 21, to: 24 }, { from: 21 }, "21-8", [21, 8]])
+    assert.equal((await patch("u1", { quiet })).status, 400);
+  assert.deepEqual((await patch("u1", { quiet: night })).data.quiet, night);
+  await send("5511911111111");
+  assert.equal(gateway.to().length, 1);
+
+  now = at(5, 21, 30);
+  await wrote("5511922222222@s.whatsapp.net");
+  assert.equal((await send("5511922222222")).Details, "Sent");
+  assert.equal(
+    (await client.chat.sendText({ Phone: "5511933333333", Body: "Code" }, { sendNow: true })).Details,
+    "Sent"
+  );
+  // The turn is free at this hour, and so is a number that doesn't space its messages out.
+  await patch("u1", { paced: false });
+  const waits = await send("5511944444444");
+  assert.deepEqual([waits.Details, waits.Timestamp], ["Queued", at(6, 8) / 1000]);
+  await send("5511955555555");
+  now = at(6, 7, 59);
+  await guard.tick();
+  await settle();
+  assert.equal(gateway.to().length, 3);
+  await later(MINUTE);
+  assert.equal(gateway.to().length, 4);
+  await run(30 * MINUTE, 60_000);
+  assert.equal(gateway.to().length, 5);
 });
 
 await check("many requests at once through a backup still take one turn", async () => {

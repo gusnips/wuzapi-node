@@ -9,7 +9,8 @@
  *  - anything else goes out when the number's turn is free, one person at a
  *    time, 15 to 25 minutes apart. The app gets `Details: "Queued"` and the
  *    message id right away;
- *  - a first message to a stranger also spends one of the number's daily slots.
+ *  - a first message to a stranger also spends one of the number's daily slots;
+ *  - in the number's quiet hours, nobody's turn comes.
  *
  * A number can name another one as its backup. While it has no connection, what its
  * app sends leaves from the backup, under the backup's queue, turn and limit. The
@@ -42,6 +43,7 @@ import {
   phoneForms,
   phoneIn,
   proxyWithSession,
+  quietEnd,
   recommendedPerDay,
   REPLY_WINDOW_MS,
   retryMs,
@@ -1049,11 +1051,12 @@ export class Guard {
 
     // A free turn belongs to whoever waited longest, not to who asked last.
     const nobodyWaits = !pending.some((message) => message.status === "queued");
+    const isNext = !inLine && (nobodyWaits || this.inTurn(number, person, now));
     const goesNow =
       !locked &&
       (atOnce ||
-        !number.settings.paced ||
-        (!inLine && (this.inTurn(number, person, now) || (nobodyWaits && number.freeAt <= now))));
+        (!number.settings.paced && !this.isQuiet(number, now)) ||
+        (isNext && this.hasTurn(number, person, now)));
     if (parsed.kind === "multipart" && !goesNow)
       return done(
         refuse(
@@ -1146,9 +1149,18 @@ export class Guard {
     return number.turnPerson === person && now - number.turnAt < TURN_MS;
   }
 
-  /** The next person's turn has come, or this is still the last person's. Nobody's, during a lock. */
+  private isQuiet(number: NumberRow, now: number): boolean {
+    return quietEnd(number.settings.quiet, now) !== null;
+  }
+
+  /**
+   * The next person's turn has come, or this is still the last person's. Nobody's during a lock,
+   * and nobody new's in the quiet hours.
+   */
   private hasTurn(number: NumberRow, person: string, now: number): boolean {
-    return !this.isLocked(number) && (number.freeAt <= now || this.inTurn(number, person, now));
+    if (this.isLocked(number)) return false;
+    if (this.inTurn(number, person, now)) return true;
+    return number.freeAt <= now && !this.isQuiet(number, now);
   }
 
   /** Starts the gap to the next person. The returned function undoes it, for a message that never left. */
@@ -1225,10 +1237,14 @@ export class Guard {
           message.status === "sending" ||
           (this.inTurn(number, message.person, now) && !this.isLocked(number)) ||
           this.replied(message.lastInAt, now);
-        if (!free && this.needsSlot(message, now) && slots-- <= 0)
-          next = Math.max(next, now + msToMidnight(now));
-        at = free ? now : next;
-        if (!free) next += gap;
+        if (free) at = now;
+        else {
+          if (this.needsSlot(message, now) && slots-- <= 0)
+            next = Math.max(next, now + msToMidnight(now));
+          next = quietEnd(number.settings.quiet, next) ?? next;
+          at = next;
+          next += gap;
+        }
         turns.set(message.person, at);
       }
       times.set(message.row, at);

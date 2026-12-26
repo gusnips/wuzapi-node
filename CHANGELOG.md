@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-26
+
+### Added
+
+- **Quiet hours**: `quiet: { "from": 21, "to": 8 }` in a number's settings, or two fields in the panel. Between those hours only replies and `sendNow` messages go out. The rest wait for the end, still in order and spaced out. A first message that waited for tomorrow's limit used to leave at midnight. The hours follow the server's clock, and the setting starts off
+
 ## [1.17.0] - 2026-12-25
 
 ### Added

@@ -53,6 +53,8 @@ const en = {
   queueEmpty: (min: number, max: number) =>
     `Nobody is waiting. Messages to people who haven't written in the last 24 hours show up here and leave one person at a time, ${min} to ${max} minutes apart.`,
   queueOff: "The queue is off, so every message goes out at once.",
+  queueQuiet: (from: string, to: string) =>
+    `From ${from} to ${to} they wait here, and start to leave at ${to}.`,
   sendingNow: "now",
   later: "later",
   cancelMessage: "Cancel",
@@ -105,6 +107,9 @@ const en = {
   gap: "Minutes between two people",
   from: "From",
   to: "to",
+  quiet: "Quiet hours",
+  quietText: "Replies to people who wrote in the last 24 hours and urgent messages still go out. The rest wait.",
+  quietError: "The two hours can't be the same.",
   typing: 'Show "typing..." before a message that waited',
   save: "Save",
   saved: "Saved.",
@@ -209,6 +214,7 @@ const pt: Text = {
   queueEmpty: (min, max) =>
     `Ninguém esperando. Mensagens para quem não escreveu nas últimas 24 horas aparecem aqui e saem uma pessoa por vez, com ${min} a ${max} minutos entre elas.`,
   queueOff: "A fila está desligada, então toda mensagem sai na hora.",
+  queueQuiet: (from, to) => `Das ${from} às ${to} elas esperam aqui e começam a sair às ${to}.`,
   sendingNow: "agora",
   later: "depois",
   cancelMessage: "Cancelar",
@@ -261,6 +267,9 @@ const pt: Text = {
   gap: "Minutos entre uma pessoa e outra",
   from: "De",
   to: "a",
+  quiet: "Horário de silêncio",
+  quietText: "Respostas a quem escreveu nas últimas 24 horas e mensagens urgentes continuam saindo. O resto espera.",
+  quietError: "Os dois horários não podem ser iguais.",
   typing: 'Mostrar "digitando..." antes de uma mensagem que esperou',
   save: "Salvar",
   saved: "Salvo.",

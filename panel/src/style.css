@@ -344,7 +344,8 @@ textarea {
   background: var(--sheet);
   resize: vertical;
 }
-input[type="number"] {
+input[type="number"],
+.hour {
   width: 6rem !important;
 }
 .code {

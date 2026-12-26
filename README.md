@@ -160,6 +160,11 @@ support this kind of connection.
 Several messages to the same person within 2 minutes go together, so a text and
 its photo don't get split up. All other routes go straight to WuzAPI.
 
+**Nights.** Set quiet hours in the panel, for example from 21:00 to 8:00. Between
+them only replies and `sendNow` messages go out. The rest wait for the morning
+and then leave one by one. The hours follow the clock of the machine the guard
+runs on, so start it with the right `TZ` (`TZ=America/Sao_Paulo`). It starts off.
+
 The guard also asks WhatsApp how it files each phone. A Brazilian number
 registered without the ninth digit gets your message whichever way you write it.
 
